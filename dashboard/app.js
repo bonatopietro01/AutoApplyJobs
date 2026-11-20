@@ -1,4 +1,5 @@
 "use strict";
+const MAX_KNOWLEDGE_EXAMPLES = 30;
 
 const state = { jobs: [], selectedId: null, detail: null, toastTimer: null, searchTimer: null, dirty: false, materialsRevision: 0, detailRequest: 0, jobsRequest: 0, workspace: "linkedin", lastWorkspace: "linkedin", lastSearch: "", lastStatus: "", sortOrder: "newest", profileHasCv: false, directoryHandle: null, aiSettings: null, aiAgents: [], aiModels: [], aiKeyConfigured: false, diagnosticEvents: [], diagnosticSince: new Date().toISOString(), knowledgeCount: 0, bulkPlanToken: null, bulkBatchId: null, bulkPollTimer: null };
 const byId = (id) => document.getElementById(id);
@@ -129,6 +130,8 @@ function generationErrorDescription(code) {
     input_too_large: "CV, annuncio o istruzioni troppo lunghi",
     local_input: "Controlla CV e profilo candidato",
     internal_error: "Errore interno; consulta Diagnostica e log",
+    expired: "Annuncio segnato come scaduto: nessuna generazione automatica",
+    possible_duplicate: "Possibile duplicato di un annuncio già fatto: rigenera a mano se serve",
   })[code] || "Controlla Diagnostica e log";
 }
 
@@ -155,6 +158,62 @@ function compareSavedJobs(a, b) {
   return byDate || jobIdentity(a).localeCompare(jobIdentity(b));
 }
 
+function preparationChannel(job) {
+  return ["scheduled", "chat"].includes(job.preparation_channel) ? job.preparation_channel : "legacy";
+}
+
+function channelLabel(channel) {
+  return channel === "scheduled" ? "Programmata" : channel === "chat" ? "Chat" : "ChatGPT";
+}
+
+function localDayKey(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function dayHeading(date) {
+  const today = new Date();
+  const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+  if (localDayKey(date) === localDayKey(today)) return "Oggi";
+  if (localDayKey(date) === localDayKey(yesterday)) return "Ieri";
+  const options = { weekday: "short", day: "numeric", month: "short" };
+  if (date.getFullYear() !== today.getFullYear()) options.year = "numeric";
+  return new Intl.DateTimeFormat("it-IT", options).format(date);
+}
+
+// AIconnector list: one heading per local day and one sub-heading per scheduled run or chat batch.
+// Groups are runs of consecutive rows in the chosen sort order, so every heading sits directly above
+// exactly the rows it counts (an interleaved chat save splits a run into two honest groups).
+function preparationGroupHeadings(sortedJobs) {
+  const groups = [];
+  let group = null;
+  for (const job of sortedJobs) {
+    const parsed = new Date(job.first_saved_at || "");
+    const valid = !Number.isNaN(parsed.valueOf());
+    const day = valid ? localDayKey(parsed) : "unknown";
+    const channel = preparationChannel(job);
+    const key = `${day}|${channel}|${channel === "scheduled" ? job.preparation_run_id || "" : ""}`;
+    if (!group || group.key !== key) {
+      group = { key, day, channel, label: valid ? dayHeading(parsed) : "Data non disponibile", jobs: [], earliest: null };
+      groups.push(group);
+    }
+    group.jobs.push(job);
+    if (valid && (!group.earliest || parsed < group.earliest)) group.earliest = parsed;
+  }
+  const headings = new Map();
+  let previousDay = null;
+  for (const group of groups) {
+    const count = group.jobs.length;
+    const time = group.earliest && group.channel === "scheduled"
+      ? ` ${new Intl.DateTimeFormat("it-IT", { hour: "2-digit", minute: "2-digit" }).format(group.earliest)}` : "";
+    headings.set(jobIdentity(group.jobs[0]), {
+      day: group.day !== previousDay ? group.label : "",
+      run: `${channelLabel(group.channel)}${time} · ${count} ${count === 1 ? "lettera" : "lettere"}`,
+    });
+    previousDay = group.day;
+  }
+  return headings;
+}
+
 function initializeJobSorting() {
   const control = byId("job-sort");
   try {
@@ -169,36 +228,43 @@ function initializeJobSorting() {
   });
 }
 
+// "openai" is the former name of the AIconnector space; old links and stored choices still work.
+function normalizeWorkspace(value) {
+  if (value === "openai") return "aiconnector";
+  return ["linkedin", "aiconnector"].includes(value) ? value : null;
+}
+
 function initializeWorkspace() {
-  const requested = new URLSearchParams(window.location.search).get("workspace");
+  const requested = normalizeWorkspace(new URLSearchParams(window.location.search).get("workspace"));
   let saved = "linkedin";
   try {
-    const stored = localStorage.getItem("job-letter-studio-workspace");
-    if (["linkedin", "openai"].includes(stored)) saved = stored;
+    const stored = normalizeWorkspace(localStorage.getItem("job-letter-studio-workspace"));
+    if (stored) saved = stored;
   } catch { /* The LinkedIn space remains the default when storage is unavailable. */ }
-  state.workspace = ["linkedin", "openai"].includes(requested) ? requested : saved;
+  state.workspace = requested || saved;
   state.lastWorkspace = state.workspace;
   renderWorkspaceChrome();
 }
 
 function renderWorkspaceChrome() {
-  const openai = state.workspace === "openai";
-  byId("workspace-title").textContent = `Il tuo spazio candidature: ${openai ? "Open AI" : "LinkedIn"}`;
-  byId("workspace-list-title").textContent = openai ? "Cover letter preparate" : "Annunci salvati";
+  const aiconnector = state.workspace === "aiconnector";
+  byId("workspace-name").textContent = aiconnector ? "AIconnector" : "LinkedIn";
+  byId("workspace-list-title").textContent = aiconnector ? "Cover letter preparate" : "Annunci salvati";
   for (const button of document.querySelectorAll(".workspace-choice")) {
     const selected = button.dataset.workspace === state.workspace;
     button.classList.toggle("selected", selected);
     button.setAttribute("aria-pressed", String(selected));
   }
-  byId("add-manual-job").hidden = openai;
-  byId("sync-button").hidden = openai;
-  byId("workspace-footer-note").textContent = openai
-    ? "Qui trovi le lettere preparate da ChatGPT. L’invio resta manuale."
+  byId("add-manual-job").hidden = aiconnector;
+  byId("sync-button").hidden = aiconnector;
+  byId("workspace-footer-note").textContent = aiconnector
+    ? "Qui trovi le lettere preparate da Claude (programmata o chat). L’invio resta manuale."
     : "LinkedIn viene solo letto. L’app non invia le tue lettere.";
 }
 
-async function switchWorkspace(nextWorkspace) {
-  if (!["linkedin", "openai"].includes(nextWorkspace) || nextWorkspace === state.workspace) return;
+async function switchWorkspace(requestedWorkspace) {
+  const nextWorkspace = normalizeWorkspace(requestedWorkspace);
+  if (!nextWorkspace || nextWorkspace === state.workspace) return;
   const previousWorkspace = state.workspace;
   state.workspace = nextWorkspace;
   state.detailRequest += 1;
@@ -231,14 +297,24 @@ function renderJobs() {
   byId("job-count").textContent = String(state.jobs.length);
   byId("result-count").textContent = state.jobs.length ? `${state.jobs.length} risultati` : "";
   if (!state.jobs.length) {
-    list.append(element("p", "list-empty", state.workspace === "openai"
-      ? "Le offerte con cover letter preparate da ChatGPT appariranno qui dopo il salvataggio nell’app."
+    list.append(element("p", "list-empty", state.workspace === "aiconnector"
+      ? "Le cover letter preparate da Claude appariranno qui, divise per giorno, dopo la prossima esecuzione programmata o una richiesta in chat."
       : "Nessun annuncio corrisponde alla ricerca. Prova a cambiare filtro."));
     return;
   }
 
   const sortedJobs = [...state.jobs].sort(compareSavedJobs);
+  const groupHeadings = state.workspace === "aiconnector" ? preparationGroupHeadings(sortedJobs) : new Map();
   for (const job of sortedJobs) {
+    const heading = groupHeadings.get(jobIdentity(job));
+    if (heading) {
+      // Headings live inside list items so the role="list" container keeps a valid structure.
+      const headingItem = element("div", "job-group-heading");
+      headingItem.setAttribute("role", "listitem");
+      if (heading.day) headingItem.append(element("h3", "job-group-day", heading.day));
+      headingItem.append(element("p", "job-group-run", heading.run));
+      list.append(headingItem);
+    }
     const jobId = jobIdentity(job);
     const selected = state.selectedId === jobId;
     const item = element("div", `job-row-item${selected ? " selected" : ""}`);
@@ -253,7 +329,12 @@ function renderJobs() {
     top.append(badge);
     row.append(top);
     row.append(element("p", "job-row-company", job.company || "Azienda non indicata"));
-    if (job.origin === "chatgpt") row.append(element("span", "job-source-badge", "Preparata in ChatGPT"));
+    if (job.origin === "chatgpt") {
+      const channel = preparationChannel(job);
+      const sourceBadge = element("span", "job-source-badge", channelLabel(channel));
+      sourceBadge.dataset.channel = channel;
+      row.append(sourceBadge);
+    }
     else if (job.source === "manual") row.append(element("span", "job-source-badge", "Inserita manualmente"));
     const generation = element("span", "job-generation", displayGeneration(job.generation));
     generation.dataset.state = job.generation?.state || "PENDING";
@@ -463,7 +544,16 @@ function renderDetail(scroll = false) {
   generationStatus.classList.toggle("is-error", generation?.state === "ERROR");
   const preparedExternally = job.origin === "chatgpt";
   byId("regenerate-job").disabled = preparedExternally || generation?.state === "RUNNING";
-  byId("regenerate-job").textContent = preparedExternally ? "Lettera preparata in ChatGPT" : generation?.state === "ERROR" ? "Riprova analisi e lettera" : "Rigenera analisi e lettera";
+  const isDraft = String(generation?.gaps || "").includes("Bozza automatica senza revisione AI");
+  // Short visible labels keep the action column compact; the full action stays in the tooltip.
+  // No aria-label here: the accessible name must match the visible text (WCAG 2.5.3).
+  const [regenerateLabel, regenerateTitle] = preparedExternally
+    ? ["Lettera pronta", `Lettera preparata da ${preparationChannel(job) === "legacy" ? "ChatGPT" : "AIconnector"}`]
+    : generation?.state === "ERROR" ? ["Riprova", "Riprova analisi e lettera"]
+    : isDraft ? ["Prepara invio", "Prepara per l’invio (revisione completa)"]
+    : ["Rigenera", "Rigenera analisi e lettera"];
+  byId("regenerate-job").textContent = regenerateLabel;
+  byId("regenerate-job").title = regenerateTitle;
   byId("generation-gaps").textContent = generation?.gaps ? `Da verificare: ${generation.gaps}` : "";
   byId("generation-gaps").classList.toggle("hidden", !generation?.gaps);
   const link = byId("linkedin-link");
@@ -489,14 +579,15 @@ function renderDetail(scroll = false) {
   const applicationSent = job.application_status === "APPLIED";
   byId("application-status-label").textContent = `Stato candidatura: ${applicationSent ? "inviata" : job.application_status === "REJECTED" ? "rifiutata" : "non inviata"}`;
   byId("mark-application-sent").disabled = applicationSent;
-  byId("mark-application-sent").textContent = applicationSent ? "Candidatura inviata" : "Segna come inviata";
+  byId("mark-application-sent").textContent = applicationSent ? "Inviata ✓" : "Segna inviata";
+  byId("mark-application-sent").title = applicationSent ? "Candidatura inviata" : "Segna come inviata";
   if (!state.dirty) {
   setCopy("company-analysis", materials?.company_analysis, "L’analisi aziendale apparirà qui quando importerai il risultato dell’agente.");
   setCopy("personalization-notes", materials?.personalization_notes, "Qui vedrai perché la lettera è stata adattata a questa azienda e a questo ruolo.");
   }
   byId("job-description").textContent = job.description || "Descrizione non disponibile nella copia locale.";
   if (!state.dirty) byId("cover-letter-text").value = materials?.cover_letter_text || "";
-  byId("add-letter-to-knowledge").disabled = !String(materials?.cover_letter_text || "").trim() || state.knowledgeCount >= 10;
+  byId("add-letter-to-knowledge").disabled = !String(materials?.cover_letter_text || "").trim() || state.knowledgeCount >= MAX_KNOWLEDGE_EXAMPLES;
   byId("export-letter-text").disabled = state.dirty || !materials?.cover_letter_text;
   byId("export-letter-word").disabled = state.dirty || !materials?.cover_letter_text;
   if (!state.dirty) byId("agent-source").value = materials?.agent_name || "";
@@ -509,6 +600,7 @@ function renderDetail(scroll = false) {
   renderResearch(state.detail.research);
   renderLaya(state.detail.local_decisions);
   renderFeedbackHistory(state.detail.feedback || []);
+  byId("application-tracking").value = state.detail.tracking?.status || "";
   if (byId("folder-hint")) byId("folder-hint").textContent = state.directoryHandle
     ? `Archivio interno: data/cover_letters/${jobIdentity(job)}/ · Download: ${state.directoryHandle.name}/[azienda - posizione - ID]/`
     : `Archivio interno: data/cover_letters/${jobIdentity(job)}/ · Per scegliere la cartella di download, apri Impostazioni.`;
@@ -813,7 +905,11 @@ async function submitLetterFeedback() {
     });
     state.detail.feedback = result.feedback || [];
     renderFeedbackHistory(state.detail.feedback);
-    resultNode.textContent = `Commento salvato per la versione ${result.version}. Per richiedere una revisione usa “Rigenera analisi e lettera”.`;
+    resultNode.textContent = `Commento salvato per la versione ${result.version}.` +
+      (result.added_to_examples ? " Voto alto: la lettera è stata aggiunta agli esempi di stile." :
+        (result.example_note && Number(byId("letter-rating").value) >= 8 ? ` Non aggiunta agli esempi: ${result.example_note}` : "")) +
+      " I commenti ripetuti diventano regole per le prossime lettere.";
+    if (result.added_to_examples) await loadKnowledge();
     resultNode.className = "inline-feedback is-success";
   } catch (error) {
     resultNode.textContent = errorForDisplay(error);
@@ -825,7 +921,7 @@ async function submitLetterFeedback() {
 async function addCurrentLetterToKnowledge() {
   if (!state.selectedId) return;
   if (state.dirty) return showToast("Salva prima le modifiche manuali della cover letter.", true);
-  if (state.knowledgeCount >= 10) return showToast("Cover Letter knowledge è piena: rimuovi o sostituisci un esempio.", true);
+  if (state.knowledgeCount >= MAX_KNOWLEDGE_EXAMPLES) return showToast("Cover Letter knowledge è piena: rimuovi o sostituisci un esempio.", true);
   if (!window.confirm("Aggiungere la cover letter attuale a Cover Letter knowledge come esempio di stile?")) return;
   const button = byId("add-letter-to-knowledge");
   button.disabled = true;
@@ -843,7 +939,7 @@ async function addCurrentLetterToKnowledge() {
     button.disabled = false;
     if (state.detail) {
       const hasLetter = Boolean(String(state.detail.materials?.cover_letter_text || "").trim());
-      byId("add-letter-to-knowledge").disabled = !hasLetter || state.knowledgeCount >= 10;
+      byId("add-letter-to-knowledge").disabled = !hasLetter || state.knowledgeCount >= MAX_KNOWLEDGE_EXAMPLES;
     }
   }
 }
@@ -1755,18 +1851,43 @@ async function regenerateJob() {
 }
 
 let lastGenerationSignature = "";
+// Poll every 5 s while letters are running, every 30 s when idle, and not at all while the tab
+// is hidden (an immediate refresh happens when it becomes visible again).
+let statusPollTimer = null;
+let generationActive = false;
+function scheduleStatusPolling() {
+  window.clearTimeout(statusPollTimer);
+  if (document.visibilityState === "hidden") return;
+  statusPollTimer = window.setTimeout(async () => {
+    await refreshGenerationStatus().catch(() => {});
+    scheduleStatusPolling();
+  }, generationActive ? 5000 : 30000);
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") refreshGenerationStatus().catch(() => {}).finally(scheduleStatusPolling);
+  else window.clearTimeout(statusPollTimer);
+});
+
 async function refreshGenerationStatus() {
   const result = await request("/api/ai/status");
+  const counts = result.summary?.counts || {};
+  const wasActive = generationActive;
+  generationActive = Number(counts.RUNNING || 0) + Number(counts.PENDING || 0) + Number(counts.QUEUED || 0) > 0;
+  if (generationActive && !wasActive) scheduleStatusPolling();
   updateAIOverview(result);
   const signature = JSON.stringify(result.summary);
   if (signature === lastGenerationSignature && !Number(result.summary?.counts?.RUNNING || 0)) return;
   lastGenerationSignature = signature;
   const params = new URLSearchParams();
+  const workspace = state.workspace;
   const query = byId("search-input").value.trim();
   const status = byId("status-filter").value;
+  // Keep the refresh scoped to the visible space, otherwise AIconnector letters leak into LinkedIn.
+  params.set("workspace", workspace);
   if (query) params.set("q", query);
   if (status) params.set("status", status);
   const jobs = await request(`/api/jobs?${params}`);
+  if (workspace !== state.workspace) return;
   state.jobs = jobs.jobs;
   renderJobs();
   if (!state.selectedId) return;
@@ -1967,7 +2088,7 @@ async function importCandidateContext() {
 async function loadKnowledge() {
   try {
     const result = await request("/api/knowledge");
-    const maxFiles = Number(result.max_files || 10);
+    const maxFiles = Number(result.max_files || MAX_KNOWLEDGE_EXAMPLES);
     state.knowledgeCount = result.files.length;
     const list = byId("knowledge-list");
     list.replaceChildren();
@@ -2037,13 +2158,13 @@ async function uploadKnowledge(replacementId = null, replacementFile = null) {
     await loadKnowledge();
     showToast(replacementId ? "Esempio sostituito in Cover Letter knowledge." : "Esempio aggiunto a Cover Letter knowledge.");
   } catch (error) { byId("knowledge-feedback").textContent = errorForDisplay(error); showToast(error, true); }
-  finally { button.disabled = !byId("knowledge-file").files?.length || state.knowledgeCount >= 10; }
+  finally { button.disabled = !byId("knowledge-file").files?.length || state.knowledgeCount >= MAX_KNOWLEDGE_EXAMPLES; }
 }
 
 function updateKnowledgeSelection() {
   const file = byId("knowledge-file").files?.[0];
   byId("knowledge-file-name").textContent = file ? `File selezionato: ${file.name}` : "Nessun file selezionato.";
-  byId("upload-knowledge").disabled = !file || state.knowledgeCount >= 10;
+  byId("upload-knowledge").disabled = !file || state.knowledgeCount >= MAX_KNOWLEDGE_EXAMPLES;
 }
 
 async function resolveAgentMigration(choice) {
@@ -2455,6 +2576,75 @@ byId("knowledge-file").addEventListener("change", () => {
 });
 byId("upload-knowledge").addEventListener("click", () => uploadKnowledge());
 byId("submit-letter-feedback").addEventListener("click", submitLetterFeedback);
+document.querySelectorAll("[data-feedback-preset]").forEach((chip) => chip.addEventListener("click", () => {
+  const input = byId("letter-feedback-comment");
+  input.value = chip.dataset.feedbackPreset;
+  input.focus();
+}));
+byId("load-generation-diagnostics")?.addEventListener("click", loadGenerationDiagnostics);
+byId("reset-company-profiles")?.addEventListener("click", resetIncompleteCompanyProfiles);
+byId("application-tracking")?.addEventListener("change", async (event) => {
+  if (!state.selectedId) return;
+  try {
+    const result = await request(`/api/jobs/${encodeURIComponent(state.selectedId)}/tracking`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: event.target.value }),
+    });
+    if (state.detail) state.detail.tracking = result.tracking;
+    showToast("Stato della candidatura salvato.");
+  } catch (error) { showToast(error, true); }
+});
+
+async function resetIncompleteCompanyProfiles() {
+  const output = byId("company-profiles-result");
+  try {
+    const status = await request("/api/company-profiles/status");
+    if (!status.incomplete) {
+      output.textContent = `Tutti i ${status.total} profili aziendali hanno fatti verificati.`;
+      return;
+    }
+    const preview = status.incomplete_companies.slice(0, 12).join(", ");
+    if (!window.confirm(`${status.incomplete} profili aziendali non hanno fatti verificati (${preview}…).\n\n` +
+        "Verranno segnati come scaduti: ogni azienda sarà ricercata di nuovo (1 ricerca web) solo quando " +
+        "generi la sua prossima lettera. Nessuna chiamata parte adesso. Continuare?")) return;
+    const result = await request("/api/company-profiles/reset-incomplete", { method: "POST" });
+    output.textContent = `${result.profiles} profili segnati per l’aggiornamento alla prossima lettera.`;
+    output.className = "inline-feedback is-success";
+  } catch (error) {
+    output.textContent = errorForDisplay(error);
+    output.className = "inline-feedback is-error";
+  }
+}
+
+async function loadGenerationDiagnostics() {
+  const output = byId("generation-diagnostics");
+  output.textContent = "Calcolo la diagnostica delle ultime generazioni…";
+  try {
+    const result = await request("/api/diagnostics/generation?days=14");
+    const summary = result.summary || {};
+    output.replaceChildren();
+    const findings = element("ul", "diagnostics-findings");
+    (summary.findings || []).forEach((text) => findings.append(element("li", "", text)));
+    output.append(element("h4", "", `Ultimi ${summary.window_days} giorni · ${summary.generations} generazioni`), findings);
+    const rows = [
+      ["Esiti", JSON.stringify(summary.outcomes || {})],
+      ["Laya (selezione)", JSON.stringify(summary.laya_selection || {})],
+      ["Motivi di revisione", JSON.stringify(summary.review_reasons || {})],
+      ["Formule trovate prima della correzione", JSON.stringify(summary.style_phrases_before_fix || {})],
+      ["Riscritture di stile applicate", String(summary.quality_rewrites_applied ?? 0)],
+      ["Esempi di stile medi per lettera", String(summary.average_style_examples ?? "—")],
+      ["Modelli", JSON.stringify(summary.models || {})],
+      ["Tempi mediani (ms)", JSON.stringify(summary.stage_median_ms || {})],
+      ["Database", JSON.stringify(summary.database || {})],
+      ["Warning nei log", JSON.stringify(summary.log_warnings || {})],
+    ];
+    const table = element("dl", "diagnostics-grid");
+    rows.forEach(([label, value]) => table.append(element("dt", "", label), element("dd", "", value)));
+    output.append(table);
+  } catch (error) {
+    output.textContent = errorForDisplay(error);
+  }
+}
 byId("add-letter-to-knowledge").addEventListener("click", addCurrentLetterToKnowledge);
 byId("preview-bulk-regeneration").addEventListener("click", previewBulkRegeneration);
 function invalidateBulkPreview() {
@@ -2538,7 +2728,7 @@ async function initializeDashboard() {
   }
   await loadSavedSyncReport();
   await refreshGenerationStatus().catch(() => {});
-  window.setInterval(() => refreshGenerationStatus().catch(() => {}), 5000);
+  scheduleStatusPolling();
 }
 
 initializeDashboard();

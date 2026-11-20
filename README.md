@@ -28,7 +28,7 @@ editable cover-letter drafts with PDF and Word versions.
 
 | Capture | Review | Prepare | Connect |
 | --- | --- | --- | --- |
-| Read your saved LinkedIn jobs through a dedicated, visible browser profile. | Keep a local SQLite snapshot with `NEW`, `PROCESSED`, and `IGNORED` states. | Review role and company research, edit letters, and archive PDF/DOCX versions. | Use MCP tools or save ChatGPT-prepared applications in the separate “Open AI” space. |
+| Read your saved LinkedIn jobs through a dedicated, visible browser profile. | Keep a local SQLite snapshot with `NEW`, `PROCESSED`, and `IGNORED` states. | Review role and company research, edit letters, and archive PDF/DOCX versions. | Let Claude Code find offers and save letters in the separate “AIconnector” space, on a schedule or from chat. |
 
 Automatic AI processing is optional. It queues imported or changed jobs only
 after you configure your own API key and explicitly enable consent and
@@ -43,12 +43,14 @@ flowchart LR
   DB --> Dashboard[Job Letter Studio dashboard<br/>127.0.0.1]
   Dashboard -->|optional, with consent and your key| API[OpenAI Responses API]
   API --> Dashboard
-  Client[ChatGPT or another MCP host] -->|MCP tools| MCP[Local MCP server]
+  Claude[Claude Code: scheduled run or chat] -->|MCP tools| MCP[Local MCP server]
+  Client[ChatGPT or another MCP host] -.->|optional| MCP
   MCP --> DB
 ```
 
 The MCP server reads the local snapshot; it does not open LinkedIn or refresh
-the saved list during a tool call. ChatGPT's custom MCP connection needs a
+the saved list during a tool call. Claude Code starts it directly through
+`.mcp.json`; see the [AIconnector guide](docs/AICONNECTOR_GUIDE.md). ChatGPT's custom MCP connection needs a
 remote route such as OpenAI Secure MCP Tunnel; the local server itself has no
 HTTP port by default.
 
@@ -89,6 +91,7 @@ to share or commit.
 - [User guide](docs/USER_GUIDE.md)
 - [Local Laya guide](docs/LAYA_GUIDE.md)
 - [Laya validation notes](docs/LAYA_VALIDATION.md)
+- [AIconnector guide](docs/AICONNECTOR_GUIDE.md)
 - [MCP and ChatGPT guide](docs/MCP_CHATGPT_GUIDE.md)
 - [Developer checks](#checks)
 - [Project orientation prompt](#copy-and-paste-prompt-understand-this-project)
@@ -131,7 +134,8 @@ commit `browser_profile/`, `data/`, or any local session files.
 - [User guide](docs/USER_GUIDE.md) — authentication, reading and syncing jobs, dashboard workflows, cover letters, file archives, and logs.
 - [Local Laya guide](docs/LAYA_GUIDE.md) — installation, current behavior, limits, and fallback.
 - [Laya validation notes](docs/LAYA_VALIDATION.md) — dated measurements, methodology, and unverified real-world outcomes.
-- [MCP and ChatGPT guide](docs/MCP_CHATGPT_GUIDE.md) — MCP tools, Secure MCP Tunnel setup, scheduled-task instructions, and data boundaries.
+- [AIconnector guide](docs/AICONNECTOR_GUIDE.md) — Claude Code connection, daily scheduled run, saving letters from chat, and the AIconnector space.
+- [MCP and ChatGPT guide](docs/MCP_CHATGPT_GUIDE.md) — MCP tool reference and the optional ChatGPT connection (Secure MCP Tunnel).
 
 ## Checks
 

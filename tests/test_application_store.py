@@ -89,7 +89,9 @@ class ApplicationStoreTests(unittest.TestCase):
         finally:
             connection.close()
         reopened = ApplicationStore(self.job_store)
-        migrated = reopened.get_company_research("Legacy Company")
+        # Profiles older than 90 days are refreshed on next use; the migrated data is still kept.
+        self.assertIsNone(reopened.get_company_research("Legacy Company"))
+        migrated = reopened.get_company_research("Legacy Company", max_age_days=100_000)
         self.assertIsNotNone(migrated)
         self.assertEqual(migrated["summary"], "Migrated company profile.")
         self.assertEqual(migrated["sources"], [source])
@@ -152,16 +154,17 @@ class ApplicationStoreTests(unittest.TestCase):
 
     def test_knowledge_library_caps_at_ten_and_supports_in_place_replacement(self) -> None:
         saved = []
-        for index in range(10):
+        from linkedin_connector.application_store import MAX_KNOWLEDGE_FILES
+        for index in range(MAX_KNOWLEDGE_FILES):
             saved.append(self.app.add_knowledge(f"sample-{index}.txt", "txt", b"Old sample", "Old style"))
         with self.assertRaises(JobStoreError):
             self.app.add_knowledge("eleventh.txt", "txt", b"Too many", "Too many")
         replaced = self.app.replace_knowledge(saved[0]["id"], "updated.md", "md", b"New", "Updated style")
-        self.assertEqual(len(self.app.list_knowledge()), 10)
+        self.assertEqual(len(self.app.list_knowledge()), MAX_KNOWLEDGE_FILES)
         self.assertEqual(replaced["filename"], "updated.md")
         self.assertEqual(self.app.knowledge_text()[0]["text"], "Updated style")
         self.assertTrue(self.app.delete_knowledge(saved[1]["id"]))
-        self.assertEqual(len(self.app.list_knowledge()), 9)
+        self.assertEqual(len(self.app.list_knowledge()), MAX_KNOWLEDGE_FILES - 1)
 
     def test_daily_call_reservations_enforce_total_and_category_limits(self) -> None:
         tasks = GenerationStore(self.job_store)

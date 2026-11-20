@@ -94,7 +94,8 @@ def _probability(value: Any) -> float:
 class LocalDecisionEngine:
     def __init__(self, store: Any, application: Any, settings_path: Path, *, router_factory: Any = None,
                  inference_timeout_seconds: float = LAYA_INFERENCE_TIMEOUT_SECONDS,
-                 process_context_factory: Any = None) -> None:
+                 process_context_factory: Any = None,
+                 warmup_wait_seconds: float = 0.0) -> None:
         self.store, self.application, self.settings_path = store, application, settings_path
         self._candidate_secret_path = settings_path.with_name("candidate_keyword_index.key")
         self._candidate_secret_guard = threading.Lock()
@@ -107,6 +108,7 @@ class LocalDecisionEngine:
         self._inference_slot: tuple[threading.Event, dict[str, Any]] | None = None
         self.inference_timeout_seconds = max(0.05, float(inference_timeout_seconds))
         self.process_context_factory = process_context_factory
+        self.warmup_wait_seconds = max(0.0, float(warmup_wait_seconds))
         self._laya_process_guard = threading.Lock()
         self._laya_request_slot = threading.Lock()
         self._laya_process: Any = None
@@ -461,6 +463,34 @@ class LocalDecisionEngine:
             except (AssertionError, OSError, RuntimeError, AttributeError, ValueError):
                 pass
 
+    def prewarm(self) -> str:
+        """Start the local Laya worker in the background so the first letter can use it.
+
+        Returns a short state for diagnostics; never raises and never downloads weights.
+        """
+        if not self.settings().get("enabled") or self.router_factory is not None:
+            return "skipped"
+        if importlib.util.find_spec("laya") is None or not _local_checkpoint_available():
+            return "unavailable"
+        if self._laya_worker_ready:
+            return "ready"
+        saved_wait, self.warmup_wait_seconds = self.warmup_wait_seconds, 0.0
+        try:
+            with self._laya_request_slot:
+                self._isolated_laya_inference_once("prewarm", {}, stage="laya_prewarm")
+        except LocalInferenceUnavailable as error:
+            state = error.code
+        except Exception:
+            state = "unavailable"
+        else:
+            state = "ready"
+        finally:
+            self.warmup_wait_seconds = saved_wait
+        log_event(logging.INFO, "generation", "laya.prewarm",
+                  "Local Laya warm-up was requested at dashboard start.",
+                  context={"stage": "laya_prewarm", "outcome": state, "cache_scope": "local_decision"})
+        return state
+
     def close(self) -> None:
         """Stop the isolated local model process during orderly application shutdown."""
         with self._laya_process_guard:
@@ -540,6 +570,32 @@ class LocalDecisionEngine:
             except queue.Empty:
                 pass
 
+            if not self._laya_worker_ready and self.warmup_wait_seconds > 0:
+                # The worker usually needs a few seconds to load. Waiting briefly here
+                # lets this generation use Laya instead of skipping it as "warming".
+                wait_deadline = time.monotonic() + self.warmup_wait_seconds
+                while not self._laya_worker_ready and time.monotonic() < wait_deadline:
+                    try:
+                        message = self._laya_responses.get(timeout=0.25)
+                    except queue.Empty:
+                        continue
+                    if not isinstance(message, dict):
+                        continue
+                    if message.get("kind") == "ready":
+                        self._laya_worker_ready = True
+                        duration = message.get("startup_duration_ms")
+                        self._laya_worker_ready_duration_ms = (
+                            duration if isinstance(duration, int) and not isinstance(duration, bool) and duration >= 0
+                            else None)
+                        log_event(logging.INFO, "generation", "laya.worker_ready",
+                                  "Local Laya worker became ready while generation waited for warm-up.",
+                                  context={"stage": stage, "outcome": "ready_after_wait",
+                                           "cache_scope": "local_decision",
+                                           "duration_ms": self._laya_worker_ready_duration_ms or 0})
+                    elif message.get("kind") == "startup_error":
+                        self._stop_laya_process(terminate=True)
+                        self._laya_retry_after = time.monotonic() + 300
+                        raise LocalInferenceUnavailable("unavailable")
             if not self._laya_worker_ready:
                 if now - self._laya_worker_started_at > 90:
                     self._stop_laya_process(terminate=True)
@@ -811,7 +867,7 @@ class LocalDecisionEngine:
                         "title": str(page.get("title") or page.get("url") or "")}
                 company_units.append(unit)
 
-        knowledge = list(deterministic_examples[:3])
+        knowledge = list(deterministic_examples[:5])
         if company_units:
             role_terms = {term.casefold() for term in re.findall(
                 r"[\wÀ-ÿ]{3,}", " ".join(str(job.get(field) or "")
@@ -895,7 +951,7 @@ class LocalDecisionEngine:
                 for index, item in enumerate(knowledge):
                     overlap = len(role_terms & set(re.findall(r"[\wÀ-ÿ]{3,}", str(item.get("text") or "").casefold())))
                     selection_units.append({"kind": "style", "index": index, "filename": item["filename"],
-                                            "text": item["text"][:2_800], "input_kind": "style_example",
+                                            "text": item["text"][:3_200], "input_kind": "style_example",
                                             "lexical_score": overlap,
                                             "source_index": len(selection_units)})
                 for item in candidate_chunks:
@@ -962,7 +1018,9 @@ class LocalDecisionEngine:
                     ranked_styles = sorted(scored_styles, key=lambda item: (item["relevance"], item["quality"]), reverse=True)
                     # Only reduce the existing lexical shortlist when local scores are clear.
                     if ranked_styles and ranked_styles[0]["relevance"] >= 70 and ranked_styles[0]["quality"] >= 70:
-                        knowledge_indices = [item["index"] for item in ranked_styles[:2]
+                        # Keep several references (reordered by Laya), dropping only
+                        # examples Laya judges incoherent, so the writer sees more variety.
+                        knowledge_indices = [item["index"] for item in ranked_styles[:4]
                                              if item["quality"] >= 60]
                         if knowledge_indices:
                             selected_examples = [knowledge[index] for index in knowledge_indices]

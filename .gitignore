@@ -23,3 +23,9 @@ Thumbs.db
 
 # Local launcher shortcut
 Job Letter Studio.lnk
+
+# External data location pointer and database backups (personal data)
+data_location.txt
+data_backups/
+*.sqlite3-wal
+*.sqlite3-shm

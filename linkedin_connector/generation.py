@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import re
+
 import logging
 import hashlib
 import json
@@ -16,6 +18,57 @@ from linkedin_connector.ai_config import AISettingsStore, APIKeyStore
 from linkedin_connector.ai_provider import AIProviderError, OpenAIProvider, WEB_SEARCH_MODEL, merge_stage_output
 from linkedin_connector.application_store import ApplicationStore
 from linkedin_connector.local_decisions import LocalDecisionEngine
+from linkedin_connector import letter_quality
+from linkedin_connector.job_sheet import build_job_sheet, sheet_as_text
+from linkedin_connector.diagnostics import DiagnosticsStore
+
+LAYA_WARMUP_WAIT_SECONDS = 20.0
+
+# The generation pipeline, in order:
+#   1. company research   – local cache (job, company profile) or one web search
+#   2. research agent     – replaced by the cached/extracted research when available
+#   3. CV Match & Writer  – API
+#   4. Reviewer           – API
+#   5. coordinator        – deterministic local readiness check after the reviewer
+#   6. quality pass       – local checks + at most one targeted rewrite (letter_quality)
+#   7. save + diagnostics
+_STAGE_ALIASES = {
+    "research": ({"job-company-research"}, {"research", "job-company-research"}),
+    "writer": ({"cv-match-writer", "candidate-matching-writing"}, {"writing", "matching", "cv-match-writer"}),
+    "reviewer": ({"reviewer", "critical-review"}, {"review", "reviewer", "critical-review"}),
+    "coordinator": ({"main-coordinator", "coordination-deliverables"}, {"coordination", "main-coordinator"}),
+}
+
+
+# AGENTS.md sections meant for chat assistants (file creation, final response layout, batch
+# handling, token tips): the app does these itself, so they are not sent with every API call.
+_RULE_SECTIONS_NOT_FOR_API = ("batch processing", "file creation and naming", "final response format",
+                              "token-efficient generation")
+
+
+def compact_rules_for_api(markdown: str) -> str:
+    parts = re.split(r"(?m)^(?=## )", markdown or "")
+    kept = [part for part in parts
+            if not any(part[3:].strip().casefold().startswith(name) for name in _RULE_SECTIONS_NOT_FOR_API)]
+    return "".join(kept).strip()
+
+
+def _accepts(function: Any, parameter: str) -> bool:
+    import inspect
+    try:
+        return parameter in inspect.signature(function).parameters
+    except (TypeError, ValueError):
+        return False
+
+
+def stage_kind(agent: dict[str, Any]) -> str:
+    """Single place that maps a configured AGENTS.md agent to its pipeline stage."""
+    agent_id = str(agent.get("id") or "").casefold()
+    phase = str(agent.get("phase") or "").casefold().replace(" ", "-")
+    for kind, (ids, phases) in _STAGE_ALIASES.items():
+        if agent_id in ids or phase in phases:
+            return kind
+    return "other"
 from linkedin_connector.database import JobStore, JobStoreError
 from linkedin_connector.generation_store import GenerationStore
 from linkedin_connector.letter_documents import render_letter_documents
@@ -86,13 +139,17 @@ class GenerationCoordinator:
         self.candidate_context = candidate_context
         self.candidate_profile = candidate_profile
         self.application_data = application_data or ApplicationStore(store)
-        self.local_decisions = LocalDecisionEngine(store, self.application_data, settings.path.with_name("laya.json"))
+        database_path = getattr(store, "database_path", None)
+        self.diagnostics = DiagnosticsStore(database_path) if database_path else None
+        self.local_decisions = LocalDecisionEngine(store, self.application_data, settings.path.with_name("laya.json"),
+                                                   warmup_wait_seconds=LAYA_WARMUP_WAIT_SECONDS)
         self.provider_factory = provider_factory
         self.renderer = renderer
         self._wake = threading.Event()
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
         self._last_quota_notice: tuple[str, str, int] | None = None
+        self._laya_executor = ThreadPoolExecutor(max_workers=3, thread_name_prefix="laya-preflight")
         self._research_prefetch_executor = ThreadPoolExecutor(
             max_workers=1, thread_name_prefix="company-research-prefetch")
         self._research_prefetch_guard = threading.Lock()
@@ -102,6 +159,7 @@ class GenerationCoordinator:
         self.tasks.reconcile()
         self._thread = threading.Thread(target=self._loop, name="cover-letter-generation", daemon=True)
         self._thread.start()
+        threading.Thread(target=self.local_decisions.prewarm, name="laya-prewarm", daemon=True).start()
         self.wake()
 
     def stop(self) -> None:
@@ -139,6 +197,13 @@ class GenerationCoordinator:
     @staticmethod
     def _cached_research_stage_output(job: dict[str, Any], research: dict[str, Any]) -> dict[str, Any]:
         """Reuse sourced company facts and extract role requirements from this posting only."""
+        sheet = build_job_sheet(job)
+        if sheet["structured"]:
+            role = f"Role: {str(job.get('title') or 'not specified')}.\n\n" + sheet_as_text(sheet)
+            return {"company_analysis": str(research.get("summary") or "No company research available.")[:8_000],
+                    "role_analysis": role[:8_000],
+                    "gaps": str(research.get("gaps") or "")[:4_000],
+                    "needs_review": False}
         description = str(job.get("description") or "")
         lines = [" ".join(line.split()) for line in description.splitlines()]
         lines = [line for line in lines if len(line) >= 35]
@@ -158,7 +223,7 @@ class GenerationCoordinator:
         return {"company_analysis": str(research.get("summary") or "No company research available.")[:8_000],
                 "role_analysis": "\n".join(role_lines)[:8_000],
                 "gaps": gaps[:4_000],
-                "needs_review": bool(gaps or not sources or not selected)}
+                "needs_review": not selected}
 
     def _schedule_research_prefetch(self, settings: dict[str, Any]) -> None:
         if (self._thread is None or self._stop.is_set() or not settings.get("web_research_enabled") or
@@ -359,15 +424,24 @@ class GenerationCoordinator:
                 self.tasks.clear_pending_daily_limit()
                 self._last_quota_notice = None
                 processed = 0
-                for _ in range(settings["max_per_cycle"]):
-                    if self._stop.is_set():
+                workers = int(settings.get("parallel_jobs") or 1)
+                stop_cycle = False
+                while processed < settings["max_per_cycle"] and not stop_cycle and not self._stop.is_set():
+                    # API calls spend most of their time waiting: process up to `workers` letters together.
+                    batch = []
+                    for _ in range(min(workers, settings["max_per_cycle"] - processed)):
+                        task = self.tasks.claim_next(auto_enabled=settings["enabled"])
+                        if task is None:
+                            break
+                        batch.append(task)
+                    if not batch:
                         break
-                    task = self.tasks.claim_next(auto_enabled=settings["enabled"])
-                    if task is None:
-                        break
-                    processed += 1
-                    if self._process(task, settings):
-                        break
+                    processed += len(batch)
+                    if len(batch) == 1:
+                        stop_cycle = bool(self._process(batch[0], settings))
+                    else:
+                        with ThreadPoolExecutor(max_workers=len(batch), thread_name_prefix="letter") as pool:
+                            stop_cycle = any(pool.map(lambda item: self._process(item, settings), batch))
                 # A bounded cycle resumes after one minute if more work remains.
                 if processed == settings["max_per_cycle"] and not self._stop.is_set():
                     self._wake.wait(timeout=60)
@@ -378,6 +452,110 @@ class GenerationCoordinator:
                           context={"error_code": "internal_error"},
                           details=_safe_exception_details(error))
 
+    def _find_duplicate(self, job: dict[str, Any]) -> dict[str, Any] | None:
+        """Another job of the same company, with a very similar title, that already has a letter."""
+        import difflib
+        from linkedin_connector.application_store import _clean_company_name
+
+        company = _clean_company_name(str(job.get("company") or ""))
+        if not company:
+            return None
+
+        def normalize_title(value: object) -> str:
+            text = re.sub(r"\(.*?\)|[^\w ]", " ", str(value or "").casefold())
+            return " ".join(text.split())
+
+        title = normalize_title(job.get("title"))
+        connection = self.store._connection()
+        try:
+            rows = connection.execute(
+                """SELECT j.linkedin_job_id, j.title, j.company FROM jobs AS j
+                   JOIN job_materials AS m ON m.linkedin_job_id = j.linkedin_job_id
+                   WHERE j.linkedin_job_id != ? AND TRIM(COALESCE(m.cover_letter_text, '')) != ''""",
+                (str(job["linkedin_job_id"]),)).fetchall()
+        finally:
+            connection.close()
+        for row in rows:
+            if _clean_company_name(str(row["company"] or "")) != company:
+                continue
+            if difflib.SequenceMatcher(None, title, normalize_title(row["title"])).ratio() >= 0.9:
+                return dict(row)
+        return None
+
+    def _save_diagnostic(self, job_id: str, request_id: str, outcome: str,
+                         diagnostic: dict[str, Any], workflow_started: float) -> None:
+        if self.diagnostics is None:
+            return
+        diagnostic["total_ms"] = round((time.perf_counter() - workflow_started) * 1_000)
+        try:
+            self.diagnostics.save(job_id, request_id, outcome, diagnostic)
+        except Exception as error:  # diagnostics must never break generation
+            log_event(logging.WARNING, "generation", "diagnostics.save_failed",
+                      "Generation diagnostics could not be saved.",
+                      context={"error_code": "diagnostics_unavailable"},
+                      details=_safe_exception_details(error))
+
+    def _quality_pass(self, job: dict[str, Any], task: dict[str, Any], settings: dict[str, Any], key: str,
+                      result: dict[str, Any], cv_text: str, context: str, global_rules: str,
+                      research: dict[str, Any], agents: list[dict[str, Any]],
+                      style_examples: list[dict[str, str]], diagnostic: dict[str, Any],
+                      used_models: set[str]) -> None:
+        """Fill the date, run local checks, and do at most one targeted style rewrite."""
+        job_id = str(task["linkedin_job_id"])
+        result["cover_letter_text"] = letter_quality.fill_date(result["cover_letter_text"])
+        before = letter_quality.analyze(result["cover_letter_text"])
+        diagnostic["quality_before"] = before
+        rewrite: dict[str, Any] = {"attempted": False, "applied": False}
+        if before["style_issues"] or before["word_count"] > letter_quality.MAX_WORDS:
+            model = str(settings["model"] if task["manual_request"] or not settings.get("auto_draft_model")
+                        else settings["auto_draft_model"])
+            reservation = self.tasks.reserve_api_call(
+                job_id, model, "agent", daily_limit=settings["max_daily_calls"],
+                category_limit=settings["max_daily_agent_calls"], stage="quality-rewrite",
+                daily_cost_limit_usd=settings.get("max_daily_cost_usd"))
+            if reservation is not None:
+                rewrite["attempted"] = True
+                provider = self.provider_factory(key, model)
+                provider.last_usage = {}
+                try:
+                    revised = provider.revise_from_feedback(
+                        job=job, current={"cover_letter_text": result["cover_letter_text"]},
+                        cv_text=cv_text, candidate_context=context, global_instructions=global_rules,
+                        research=research, rating=5, comment=letter_quality.revision_comment(before),
+                        agents=agents, knowledge=style_examples)
+                    candidate = letter_quality.fill_date(str(revised.get("revised_letter") or ""))
+                    after_candidate = letter_quality.analyze(candidate)
+                    if (candidate.strip() and not after_candidate["blocking"] and
+                            after_candidate["style_issue_count"] < before["style_issue_count"] + (
+                                1 if before["word_count"] > letter_quality.MAX_WORDS else 0)):
+                        result["cover_letter_text"] = candidate
+                        rewrite["applied"] = True
+                        used_models.add(model)
+                except Exception as error:
+                    rewrite["error"] = getattr(error, "code", "rewrite_failed")
+                finally:
+                    usage = getattr(provider, "last_usage", None)
+                    usage = dict(usage) if isinstance(usage, dict) else {}
+                    usage.setdefault("duration_ms", int(getattr(provider, "last_duration_ms", 0)))
+                    self.tasks.finish_api_call(reservation, usage)
+            else:
+                rewrite["skipped"] = "daily_limit"
+        after = letter_quality.analyze(result["cover_letter_text"])
+        diagnostic["quality_rewrite"] = rewrite
+        diagnostic["quality_after"] = after
+        notes = after["blocking"] + after["warnings"]
+        for note in notes:
+            line = "[Qualità] " + note
+            if line not in result["gaps"]:
+                result["gaps"] = (result["gaps"].rstrip() + "\n" + line).strip()
+        if after["blocking"]:
+            result["needs_review"] = True
+            diagnostic["review_reasons"].append("quality_blocking")
+        log_event(logging.INFO, "generation", "generation.quality_checked",
+                  "Local letter quality check completed.",
+                  context={"stage": "quality", "outcome": "rewritten" if rewrite["applied"] else "checked",
+                           "count": after["style_issue_count"]})
+
     def _process(self, task: dict[str, Any], settings: dict[str, Any]) -> bool:
         job_id = str(task["linkedin_job_id"])
         digest = str(task["job_hash"])
@@ -386,6 +564,8 @@ class GenerationCoordinator:
         with bind_request_id(request_id):
             phase_started: dict[str, float] = {}
             phase_logged: set[str] = set()
+            diagnostic: dict[str, Any] = {"stage_ms": {}, "models": [], "review_reasons": [],
+                                          "manual_request": bool(task["manual_request"])}
 
             def start_phase(name: str) -> None:
                 phase_started[name] = time.perf_counter()
@@ -395,6 +575,7 @@ class GenerationCoordinator:
                 if started is None or name in phase_logged:
                     return
                 phase_logged.add(name)
+                diagnostic["stage_ms"][name] = round((time.perf_counter() - started) * 1_000)
                 log_event(logging.INFO, "generation", "generation.stage_timing",
                           "Generation phase duration recorded.",
                           context={"generation_id": request_id, "stage": name,
@@ -416,11 +597,40 @@ class GenerationCoordinator:
                 key = self.keys.get()
                 if not key:
                     raise AIProviderError("Chiave API assente.", "authentication")
+                if not task["manual_request"]:
+                    tracking = self.application_data.get_tracking(job_id) or {}
+                    if tracking.get("status") == "EXPIRED":
+                        finish_pending_phases("expired")
+                        self.tasks.fail(job_id, digest, "expired", request_id)
+                        self._save_diagnostic(job_id, request_id, "EXPIRED", diagnostic, workflow_started)
+                        return False
+                    duplicate = self._find_duplicate(job)
+                    if duplicate is not None:
+                        # Near-identical postings (same company, almost the same title) would
+                        # cost a full generation for an almost identical letter.
+                        finish_pending_phases("possible_duplicate")
+                        self.tasks.fail(job_id, digest, "possible_duplicate", request_id)
+                        diagnostic["duplicate_of"] = duplicate["linkedin_job_id"]
+                        self._save_diagnostic(job_id, request_id, "DUPLICATE", diagnostic, workflow_started)
+                        log_event(logging.INFO, "generation", "generation.possible_duplicate",
+                                  "Automatic generation skipped a near-duplicate posting; regenerate manually if needed.",
+                                  context={"generation_id": request_id, "outcome": "possible_duplicate",
+                                           "duplicate_of": duplicate["linkedin_job_id"]})
+                        return False
                 finish_phase("generation_setup", "ready")
                 start_phase("input_read")
                 cv_text = self.candidate_profile.read_text()
                 context = self.candidate_context.load()
-                global_rules = self.agents_markdown.general_instructions()
+                global_rules = compact_rules_for_api(self.agents_markdown.general_instructions())
+                try:
+                    recurring = self.application_data.recurring_feedback()
+                except Exception:
+                    recurring = []
+                if recurring:
+                    global_rules += ("\n\n## Feedback ricorrenti di Pietro sulle lettere precedenti\n"
+                                     "Evita questi difetti segnalati più volte:\n" + "\n".join(
+                                         f"- {item['comment']} (segnalato {item['count']} volte)" for item in recurring))
+                diagnostic["recurring_feedback_rules"] = len(recurring)
                 agents = self.agents_markdown.agents()
                 finish_phase("input_read", "ready")
                 self.tasks.set_stage(job_id, digest, "local-decisions")
@@ -428,14 +638,14 @@ class GenerationCoordinator:
                 # style and duplicate scores remain an explicit UI action because they
                 # are advisory and were adding several extra CPU batches per letter.
                 local_started = time.perf_counter()
-                local_decisions = self.local_decisions.analyze(job, cv_text, context, detailed=False)
-                log_event(logging.INFO, "generation", "generation.stage_timing",
-                          "Local decision and role preflight completed.",
-                          context={"generation_id": request_id, "stage": "laya_preflight", "duration_ms": round((time.perf_counter() - local_started) * 1_000),
-                                   "outcome": local_decisions.get("state", "UNKNOWN")})
-                if local_decisions.get("state") == "READY":
-                    self.local_decisions.clear_replaced_stages(job_id)
-                    local_decisions["replaced_agent_stages"] = []
+                # Laya runs on CPU (seconds when not cached): start it now and collect it after the
+                # company research/cache work below, instead of waiting for it first.
+                laya_future = self._laya_executor.submit(
+                    self.local_decisions.analyze, job, cv_text, context, detailed=False)
+                job_sheet = build_job_sheet(job)
+                diagnostic["job_sheet"] = {"structured": job_sheet["structured"],
+                                           "must_have": len(job_sheet["must_have"]),
+                                           "nice_to_have": len(job_sheet["nice_to_have"])}
                 start_phase("provider_setup")
                 provider = self.provider_factory(key, settings["model"])
                 job_hash = self._job_research_hash(job)
@@ -466,7 +676,8 @@ class GenerationCoordinator:
                         job_id, WEB_SEARCH_MODEL, "company_research",
                         daily_limit=settings["max_daily_calls"],
                         category_limit=settings["max_daily_research_calls"],
-                        stage="company_research")
+                        stage="company_research",
+                        daily_cost_limit_usd=settings.get("max_daily_cost_usd"))
                     if reservation is None:
                         self.application_data.save_research(
                             job_id, state="UNAVAILABLE", error_code="research_limit", job_hash=job_hash)
@@ -546,6 +757,14 @@ class GenerationCoordinator:
                         finish_phase("web_pages", pages_outcome, page_count=len(research_pages),
                                      cached=bool(research_pages) and all(page.get("cached") is True
                                                                          for page in research_pages))
+                local_decisions = laya_future.result()
+                log_event(logging.INFO, "generation", "generation.stage_timing",
+                          "Local decision and role preflight completed.",
+                          context={"generation_id": request_id, "stage": "laya_preflight", "duration_ms": round((time.perf_counter() - local_started) * 1_000),
+                                   "outcome": local_decisions.get("state", "UNKNOWN"), "overlap": True})
+                if local_decisions.get("state") == "READY":
+                    self.local_decisions.clear_replaced_stages(job_id)
+                    local_decisions["replaced_agent_stages"] = []
                 start_phase("context_prepare")
                 generation_context = self.local_decisions.prepare_generation_context(
                     job, cv_text, context, research, research_pages)
@@ -572,19 +791,25 @@ class GenerationCoordinator:
                 result: dict[str, Any] = {
                     "company_analysis": research["summary"], "role_analysis": "", "personalization_notes": "",
                     "cover_letter_text": "", "gaps": research.get("gaps", ""),
-                    "needs_review": bool(research.get("gaps") or not research.get("sources")),
+                    "needs_review": False,
                 }
                 active_agents = [agent for agent in agents if agent["enabled"]]
                 used_models: set[str] = set()
                 replaced_stages: list[str] = []
                 completed_agents: list[dict[str, Any]] = []
-                has_research_agent = any(
-                    str(item.get("id") or "").casefold() == "job-company-research" or
-                    str(item.get("phase") or "").casefold().replace(" ", "-") in {"research", "job-company-research"}
-                    for item in active_agents)
+                has_research_agent = any(stage_kind(item) == "research" for item in active_agents)
                 if not has_research_agent:
                     self._schedule_research_prefetch(settings)
+                agent_clock: list[Any] = []
+
+                def close_agent_clock() -> None:
+                    if agent_clock:
+                        name, started_at = agent_clock.pop()
+                        diagnostic["stage_ms"]["agent:" + name] = round((time.perf_counter() - started_at) * 1_000)
+
                 for index, agent in enumerate(active_agents):
+                    close_agent_clock()
+                    agent_clock.append((str(agent.get("id") or agent.get("phase")), time.perf_counter()))
                     if not self.tasks.is_running(job_id, digest):
                         finish_pending_phases("superseded")
                         log_event(logging.WARNING, "generation", "generation.superseded",
@@ -605,8 +830,8 @@ class GenerationCoordinator:
                     self.tasks.set_stage(job_id, digest, str(agent["phase"]))
                     agent_id = str(agent.get("id") or "").casefold()
                     agent_phase = str(agent.get("phase") or "").casefold().replace(" ", "-")
-                    is_research_agent = (agent_id == "job-company-research" or
-                                         agent_phase in {"research", "job-company-research"})
+                    kind = stage_kind(agent)
+                    is_research_agent = kind == "research"
                     stage_started = time.perf_counter()
                     if research_cache_hit and is_research_agent:
                         stage_input = {key: value for key, value in result.items() if key != "local_decisions"}
@@ -626,13 +851,9 @@ class GenerationCoordinator:
                                            "outcome": "cache"})
                         self._schedule_research_prefetch(settings)
                         continue
-                    local_stage = ("research" if agent_id == "job-company-research" or agent_phase in {"research", "job-company-research"}
-                                   else "coordinator" if agent_id == "main-coordinator" or agent_phase in {"coordination", "main-coordinator"}
-                                   else None)
-                    if (local_stage == "coordinator" and not any(
-                            item.get("id") in {"reviewer", "critical-review"} or
-                            str(item.get("phase") or "").casefold().replace(" ", "-") in {"review", "reviewer", "critical-review"}
-                            for item in completed_agents)):
+                    local_stage = kind if kind in {"research", "coordinator"} else None
+                    if (local_stage == "coordinator" and
+                            not any(stage_kind(item) == "reviewer" for item in completed_agents)):
                         local_stage = None
                     local_mode = self.local_decisions.settings()["enabled"]
                     durable_company_coordinator = (
@@ -643,6 +864,12 @@ class GenerationCoordinator:
                             (local_mode and local_decisions.get("state") == "READY") or
                             durable_company_coordinator
                         ))
+                    if (kind == "reviewer" and not task["manual_request"] and settings.get("auto_skip_reviewer")):
+                        # Cheap automatic draft: no API review; the local quality pass still runs and the
+                        # full review happens on "Prepara per l'invio" (manual regeneration).
+                        completed_agents.append(agent)
+                        diagnostic["reviewer_skipped"] = True
+                        continue
                     if use_local_stage:
                         local_output = self.local_decisions.local_agent_output(
                             local_stage, job, research, local_decisions, result, completed_agents)
@@ -674,14 +901,17 @@ class GenerationCoordinator:
                         if is_research_agent:
                             self._schedule_research_prefetch(settings)
                         continue
-                    agent_model = str(agent.get("model") or settings["model"])
+                    agent_model = str(agent.get("model") or (
+                        settings.get("auto_draft_model") if (not task["manual_request"] and settings.get("auto_draft_model"))
+                        else settings["model"]))
                     agent_provider = self.provider_factory(key, agent_model)
                     reservation = self.tasks.reserve_api_call(
                         job_id, agent_model, "agent", daily_limit=settings["max_daily_calls"],
                         category_limit=settings["max_daily_agent_calls"],
-                        stage=agent_id or agent_phase)
+                        stage=agent_id or agent_phase,
+                        daily_cost_limit_usd=settings.get("max_daily_cost_usd"))
                     if reservation is None:
-                        raise AIProviderError("Limite giornaliero di chiamate AI raggiunto.", "usage_limit")
+                        raise AIProviderError("Limite giornaliero di chiamate o di spesa AI raggiunto.", "usage_limit")
                     log_event(logging.INFO, "generation", "generation.stage_started",
                               "AI generation stage started.",
                               context={"stage_index": index + 1, "stage_count": len(active_agents),
@@ -692,13 +922,13 @@ class GenerationCoordinator:
                     try:
                         if local_decisions.get("state") != "DISABLED":
                             result["local_decisions"] = local_decisions
-                        is_writer = (agent_id in {"cv-match-writer", "candidate-matching-writing"} or
-                                     agent_phase in {"writing", "matching", "cv-match-writer"})
+                        is_writer = kind == "writer"
                         result = agent_provider.run_agent(
                             agent=agent, global_instructions=global_rules, job=job,
                             cv_text=cv_text, candidate_context=context, previous=result,
                             research=writer_research if is_writer else research, knowledge=style_examples,
                             candidate_evidence=(generation_context.get("candidate_evidence") if is_writer else None),
+                            **({"job_sheet": job_sheet} if _accepts(agent_provider.run_agent, "job_sheet") else {}),
                         )
                         # run_agent intentionally returns only application fields. Keep the
                         # compact local preflight available to subsequent sequential stages.
@@ -719,6 +949,24 @@ class GenerationCoordinator:
                                            "outcome": stage_outcome})
                     if is_research_agent:
                         self._schedule_research_prefetch(settings)
+                close_agent_clock()
+                diagnostic["models"] = sorted(used_models)
+                diagnostic["style_examples"] = [item.get("filename") for item in style_examples]
+                diagnostic["laya"] = {
+                    "preflight_state": local_decisions.get("state"),
+                    "selection_state": (generation_context.get("summary") or {}).get("state"),
+                    "selection_reason": (generation_context.get("summary") or {}).get("reason"),
+                    "replaced_stages": list(replaced_stages)}
+                diagnostic["research"] = {"cache_hit": bool(research_cache_hit),
+                                          "sources": len(research.get("sources") or []),
+                                          "has_gaps": bool(research.get("gaps"))}
+                if diagnostic.get("reviewer_skipped"):
+                    note = "[Info] Bozza automatica senza revisione AI: usa 'Prepara per l'invio' prima di candidarti."
+                    if note not in result["gaps"]:
+                        result["gaps"] = (result["gaps"].rstrip() + "\n" + note).strip()
+                if result.get("cover_letter_text"):
+                    self._quality_pass(job, task, settings, key, result, cv_text, context, global_rules,
+                                       research, agents, style_examples, diagnostic, used_models)
                 start_phase("final_validation")
                 current_settings = self.settings.load()
                 if (not current_settings["consent"] or self.keys.get() != key or
@@ -733,10 +981,13 @@ class GenerationCoordinator:
                 if not result["cover_letter_text"]:
                     raise AIProviderError("L'agente non ha prodotto una cover letter.", "invalid_response")
                 if research.get("gaps") or not research.get("sources"):
-                    issue = str(research.get("gaps") or "Nessuna fonte aziendale verificata.")
+                    # Informational only: incomplete company research no longer forces
+                    # REVIEW. Blocking reasons come from agents and the quality check.
+                    issue = "[Info] " + str(research.get("gaps") or "Nessuna fonte aziendale verificata.")
                     if issue not in result["gaps"]:
                         result["gaps"] = (result["gaps"].rstrip() + "\n" + issue).strip()
-                    result["needs_review"] = True
+                if result.get("needs_review") and "agent_flag" not in diagnostic["review_reasons"]:
+                    diagnostic["review_reasons"].append("agent_flag")
                 finish_phase("final_validation", "ready_to_save")
                 if local_decisions.get("state") == "READY":
                     result["local_decisions"] = {**local_decisions,
@@ -752,6 +1003,9 @@ class GenerationCoordinator:
                     save_outcome = "saved" if committed else "superseded"
                 finally:
                     finish_phase("text_save", save_outcome)
+                self._save_diagnostic(job_id, request_id,
+                                      ("REVIEW" if result["needs_review"] else "READY") if committed else "SUPERSEDED",
+                                      diagnostic, workflow_started)
                 if committed:
                     log_event(logging.INFO, "generation", "generation.completed",
                               "AI analysis and letter were saved for one job.",
@@ -785,6 +1039,8 @@ class GenerationCoordinator:
                     return True
                 finish_pending_phases("failed")
                 self.tasks.fail(job_id, digest, code, request_id)
+                diagnostic["error_code"] = code
+                self._save_diagnostic(job_id, request_id, "ERROR", diagnostic, workflow_started)
                 log_event(logging.ERROR, "generation", "generation.failed",
                           "AI generation failed for one job.",
                           context={"generation_id": request_id, "outcome": "failed", "error_code": code,
@@ -792,6 +1048,8 @@ class GenerationCoordinator:
             except Exception as error:
                 finish_pending_phases("failed")
                 self.tasks.fail(job_id, digest, "internal_error", request_id)
+                diagnostic["error_code"] = "internal_error"
+                self._save_diagnostic(job_id, request_id, "ERROR", diagnostic, workflow_started)
                 log_event(logging.ERROR, "generation", "generation.failed",
                           "AI generation failed due to an internal error.",
                           context={"generation_id": request_id, "outcome": "failed", "error_code": "internal_error",

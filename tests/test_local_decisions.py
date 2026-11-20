@@ -412,7 +412,7 @@ class LocalDecisionTests(unittest.TestCase):
         self.assertEqual(result["summary"]["state"], "READY")
         self.assertEqual(len(self.router.batch_calls), 1)
         self.assertLessEqual(self.router.batch_calls[0]["count"], 8)
-        self.assertLessEqual(len(result["knowledge"]), 3)
+        self.assertLessEqual(len(result["knowledge"]), 4)
         call_count = len(self.router.batch_calls)
         cached = self.engine.prepare_generation_context(
             self.job, long_cv, "Candidate engineering experience.",

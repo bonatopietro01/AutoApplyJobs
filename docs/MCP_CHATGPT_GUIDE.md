@@ -1,5 +1,8 @@
 # MCP and ChatGPT guide
 
+> The main way to fill the AIconnector space is now Claude Code, scheduled or from chat: see the
+> [AIconnector guide](AICONNECTOR_GUIDE.md). The ChatGPT connection below remains available as an option.
+
 This guide documents the MCP tools backed by the local SQLite database and the optional ChatGPT connection. The local MCP server does not browse LinkedIn or refresh the saved-jobs list. [Return to the README](../README.md).
 
 ## MCP server
@@ -17,7 +20,10 @@ saving a ChatGPT-prepared application with its generated documents:
 | `mark_processed` | Change one local job state to `PROCESSED` |
 | `check_prepared_job_url` | Check one canonical URL against ChatGPT-prepared records only, returning compact metadata |
 | `get_cover_letter_context` | Return the saved CV, candidate context, Writer guidance, and up to three relevant cover-letter examples for a named offer |
-| `save_prepared_job` | Save a ChatGPT-prepared offer, announcement and application URLs, analysis, sources, letter, PDF, and DOCX without queueing app API generation |
+| `save_prepared_job` | Save an externally prepared offer (Claude Code or ChatGPT), announcement and application URLs, analysis, sources, letter, PDF, and DOCX without queueing app API generation |
+| `get_job_search_criteria` | Read the AIconnector search criteria in `data/user_profile/AICONNECTOR_SEARCH.md` |
+| `list_known_job_urls` | List URLs already stored in any space, to avoid duplicates |
+| `get_preparation_summary` | Group AIconnector letters by local day, channel, and scheduled run |
 
 `get_cover_letter_context` sends only the requested, bounded excerpts to the
 connected ChatGPT app: up to 14,000 CV characters, 8,000 candidate-context
@@ -26,8 +32,11 @@ style examples. The examples guide tone and structure; they are not evidence
 of the candidate's experience. The MCP server does not log these returned
 contents. Review your profile and examples before enabling access.
 
-`save_prepared_job` stores the record with origin `chatgpt`; the dashboard shows
-it in “Il tuo spazio candidature: Open AI”. Jobs and letters prepared through
+`save_prepared_job` stores the record with origin `chatgpt` (the internal name is kept for
+existing records); the dashboard shows it in “Il tuo spazio candidature: AIconnector”.
+Optional arguments `channel` (`scheduled` or `chat`; leave it empty for ChatGPT, shown as
+“ChatGPT”) and `run_id` (required for `scheduled`) let the dashboard group letters by day and run. Additional read-only tools:
+`get_job_search_criteria`, `list_known_job_urls`, and `get_preparation_summary`. Jobs and letters prepared through
 the app remain in the LinkedIn space. The same canonical URL may exist once in
 each space; repeat saves inside one space keep the existing record and letter.
 The MCP save call requires the announcement URL and application URL separately.
@@ -104,7 +113,7 @@ This project does not create a tunnel or upload the database automatically.
    offers exist. Before preparing each offer, call check_prepared_job_url with
    its announcement URL. Skip it only when that tool returns found=true for an
    origin=chatgpt record. A LinkedIn or manual record with the same URL is not
-   a duplicate for this routine: prepare and save a separate Open AI record.
+   a duplicate for this routine: prepare and save a separate AIconnector record.
    The tool returns only a compact match, not descriptions or letters. Continue
    searching only while there are more qualifying new offers and the
    20-new-offer limit has not been reached.
@@ -140,7 +149,7 @@ This project does not create a tunnel or upload the database automatically.
    ```
 
    A task that needs approval for each write is not unattended. Test one
-   controlled run and confirm the record appears in the Open AI space before
+   controlled run and confirm the record appears in the AIconnector space before
    relying on it.
 
 The routine, account permissions, custom app and tunnel are not activated by

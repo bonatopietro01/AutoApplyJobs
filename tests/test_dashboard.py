@@ -23,6 +23,13 @@ from tests.test_automation import FakeCredentialBackend, FakeProvider
 from tests.test_database import make_job
 
 
+def sample_letter(marker: str) -> str:
+    """A realistic letter: example uploads are validated as cover letters."""
+    body = ("In my current role I built Python tools that automate data checks for my team, "
+            "and I worked with business stakeholders to decide what to improve first. ") * 6
+    return f"Dear Hiring Team,\n\n{marker}. I am applying for the role.\n\n{body}\n\nBest regards,\nPietro"
+
+
 TEST_AGENTS_MARKDOWN = ("# Test agents\n\nOne unified workflow.\n\n"
                         "## Internal roles and workflow\n\n### 1. Writer\n"
                         "<!-- agent:id=writer phase=writing enabled=true -->\n\n"
@@ -423,7 +430,7 @@ class DashboardHTTPTests(unittest.TestCase):
         origin = self.base_url
         for index in range(10):
             boundary = f"----KnowledgeBoundary{index}"
-            text = f"Sample letter {index}"
+            text = sample_letter(f"Sample letter {index}")
             multipart = (f"--{boundary}\r\n"
                 f'Content-Disposition: form-data; name="file"; filename="sample-{index}.txt"\r\n'
                 "Content-Type: text/plain\r\n\r\n" + text + f"\r\n--{boundary}--\r\n").encode()
@@ -433,7 +440,7 @@ class DashboardHTTPTests(unittest.TestCase):
         files = json.loads(listing)["files"]
         self.assertEqual(len(files), 10)
         _, _, preview = self.request(f"/api/knowledge/{files[0]['id']}")
-        self.assertEqual(json.loads(preview)["extracted_text"], "Sample letter 0")
+        self.assertEqual(json.loads(preview)["extracted_text"], sample_letter("Sample letter 0"))
 
         boundary = "----KnowledgeReplacement"
         multipart = (f"--{boundary}\r\n"
@@ -519,14 +526,14 @@ class DashboardHTTPTests(unittest.TestCase):
         self.assertEqual(self.server.generation_tasks.summary()["usage"]["calls"], usage_before)
 
     def test_current_cover_letter_can_be_saved_to_local_knowledge_once(self) -> None:
-        self.store.save_job_materials("123456789", cover_letter_text="A job-specific style example.")
+        letter = sample_letter("A job-specific style example")
+        self.store.save_job_materials("123456789", cover_letter_text=letter)
         headers = {"Origin": self.base_url}
         _, _, response = self.request("/api/jobs/123456789/knowledge", method="POST", headers=headers)
         result = json.loads(response)
-        self.assertEqual(result["max_files"], 10)
+        self.assertEqual(result["max_files"], 30)
         self.assertEqual(result["file"]["file_format"], "txt")
-        self.assertEqual(self.server.application_data.knowledge_text()[0]["text"],
-                         "A job-specific style example.")
+        self.assertEqual(self.server.application_data.knowledge_text()[0]["text"], letter)
         with self.assertRaises(HTTPError) as error:
             self.request("/api/jobs/123456789/knowledge", method="POST", headers=headers)
         self.assertEqual(error.exception.code, 409)
@@ -920,7 +927,7 @@ class DashboardHTTPTests(unittest.TestCase):
         settings["consent"] = settings["enabled"] = True
         settings["web_research_enabled"] = True
         self.server.ai_settings.save(settings)
-        self.server.sync_coordinator.reader = lambda existing_ids: [make_job("987654321")]
+        self.server.sync_coordinator.reader = lambda existing_ids: [make_job("987654321", title="Process Engineer")]
         self.request("/api/sync", method="POST", headers={"Origin": self.base_url})
         until = time.monotonic() + 4
         while time.monotonic() < until:

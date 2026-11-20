@@ -18,7 +18,30 @@ from urllib.parse import parse_qsl, urlencode
 from linkedin_connector.models import LinkedInJob
 from linkedin_connector.observability import log_event, log_exception
 
-DEFAULT_DATABASE_PATH = Path(__file__).resolve().parents[1] / "data" / "jobs.sqlite3"
+PROJECT_DIRECTORY = Path(__file__).resolve().parents[1]
+DATA_LOCATION_FILE = PROJECT_DIRECTORY / "data_location.txt"
+ENV_DATA_DIRECTORY = "LINKEDIN_CONNECTOR_DATA_DIR"
+
+
+def resolve_data_directory() -> Path:
+    """Data folder: env var, then data_location.txt (written by scripts/move_data.py), then ./data.
+
+    Keeping the live SQLite database outside OneDrive avoids sync conflicts on an open file;
+    scripts/move_data.py copies it safely and backups can still be written into OneDrive.
+    """
+    configured = os.environ.get(ENV_DATA_DIRECTORY, "").strip()
+    if not configured and DATA_LOCATION_FILE.exists():
+        try:
+            configured = DATA_LOCATION_FILE.read_text(encoding="utf-8").strip()
+        except OSError:
+            configured = ""
+    if configured:
+        return Path(os.path.expandvars(configured)).expanduser()
+    return PROJECT_DIRECTORY / "data"
+
+
+DEFAULT_DATABASE_PATH = resolve_data_directory() / "jobs.sqlite3"
+SQLITE_BUSY_TIMEOUT_MS = 15_000
 JOB_STATUSES = ("NEW", "PROCESSED", "IGNORED")
 JOB_ID_PATTERN = re.compile(r"/jobs/view/(\d+)", re.IGNORECASE)
 ACTIVE_JOB_FILTER = "(j.source = 'manual' OR j.linkedin_saved = 1)"
@@ -31,6 +54,11 @@ MAX_PREPARED_URL_CHARS = 2_000
 MAX_SOURCE_REFERENCE_CHARS = 2_000
 MAX_SOURCE_REFERENCE_COUNT = 50
 MAX_SOURCE_REFERENCE_TOTAL_CHARS = 30_000
+# AIconnector preparation metadata. Values are stored in English; the dashboard localizes them.
+PREPARATION_CHANNELS = ("scheduled", "chat")
+PREPARATION_RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+MAX_KNOWN_URLS = 2_000
+MAX_SUMMARY_DAYS = 60
 
 
 class JobStoreError(ValueError):
@@ -99,6 +127,7 @@ class JobStore:
     def __init__(self, database_path: Path | str = DEFAULT_DATABASE_PATH) -> None:
         self.database_path = Path(database_path).expanduser().resolve()
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        self._enable_wal()
         connection = self._connection()
         try:
             connection.executescript(
@@ -131,7 +160,9 @@ class JobStore:
                     application_status TEXT NOT NULL DEFAULT 'NOT_APPLIED'
                         CHECK (application_status IN ('NOT_APPLIED', 'APPLIED', 'REJECTED')),
                     application_status_updated_at TEXT NOT NULL DEFAULT '',
-                    source_references TEXT NOT NULL DEFAULT '[]'
+                    source_references TEXT NOT NULL DEFAULT '[]',
+                    preparation_channel TEXT NOT NULL DEFAULT '',
+                    preparation_run_id TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_jobs_status_first_saved
                     ON jobs(status, first_saved_at DESC);
@@ -198,6 +229,9 @@ class JobStore:
                 "application_status": "TEXT NOT NULL DEFAULT 'NOT_APPLIED' CHECK (application_status IN ('NOT_APPLIED', 'APPLIED', 'REJECTED'))",
                 "application_status_updated_at": "TEXT NOT NULL DEFAULT ''",
                 "source_references": "TEXT NOT NULL DEFAULT '[]'",
+                # AIconnector metadata: additive, empty for every pre-existing record.
+                "preparation_channel": "TEXT NOT NULL DEFAULT ''",
+                "preparation_run_id": "TEXT NOT NULL DEFAULT ''",
             }
             for name, definition in migrations.items():
                 if name not in job_columns:
@@ -258,13 +292,16 @@ class JobStore:
                     application_status TEXT NOT NULL DEFAULT 'NOT_APPLIED'
                         CHECK (application_status IN ('NOT_APPLIED', 'APPLIED', 'REJECTED')),
                     application_status_updated_at TEXT NOT NULL DEFAULT '',
-                    source_references TEXT NOT NULL DEFAULT '[]'
+                    source_references TEXT NOT NULL DEFAULT '[]',
+                    preparation_channel TEXT NOT NULL DEFAULT '',
+                    preparation_run_id TEXT NOT NULL DEFAULT ''
                 )""")
                 columns = (
                     "job_key,linkedin_job_id,normalized_url,title,company,location,linkedin_url,description,"
                     "description_complete,status,first_saved_at,last_seen_at,last_changed_at,"
                     "suppress_auto_generation,linkedin_saved,source,source_fingerprint,origin,application_url,"
-                    "application_status,application_status_updated_at,source_references"
+                    "application_status,application_status_updated_at,source_references,"
+                    "preparation_channel,preparation_run_id"
                 )
                 connection.execute(
                     f"INSERT INTO jobs_origin_migration ({columns}) SELECT {columns} FROM jobs"
@@ -292,10 +329,41 @@ class JobStore:
         connection.commit()
 
     def _connection(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.database_path, timeout=10)
+        connection = sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
         return connection
+
+    def _enable_wal(self) -> None:
+        """WAL lets the dashboard, the generation worker and the MCP server read while one writes."""
+        connection = sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.Error:
+            pass  # e.g. a read-only or network location: keep the default journal
+        finally:
+            connection.close()
+
+    def backup_to(self, destination_directory: Path | str, *, keep: int = 14) -> Path:
+        """Consistent online copy (SQLite backup API), safe even while the app is writing."""
+        folder = Path(destination_directory).expanduser()
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+        target = folder / f"jobs-{stamp}.sqlite3"
+        temporary = folder / f".jobs-{stamp}-{secrets.token_hex(4)}.tmp"
+        source = sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
+        destination = sqlite3.connect(temporary)
+        try:
+            source.backup(destination)
+        finally:
+            destination.close()
+            source.close()
+        os.replace(temporary, target)
+        for old in sorted(folder.glob("jobs-*.sqlite3"))[:-keep] if keep > 0 else []:
+            old.unlink(missing_ok=True)
+        return target
 
     def _fetch_all(self, sql: str, parameters: tuple[object, ...] = ()) -> list[dict[str, object]]:
         connection: sqlite3.Connection | None = None
@@ -792,6 +860,59 @@ class JobStore:
             (canonical_url, legacy_url, canonical_url),
         )
 
+    def list_known_job_urls(self, limit: int = 500) -> list[dict[str, object]]:
+        """Return compact URL records from every origin so external preparers can skip duplicates."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > MAX_KNOWN_URLS:
+            raise JobStoreError(f"limit must be between 1 and {MAX_KNOWN_URLS}.")
+        return self._fetch_all(
+            """SELECT normalized_url, application_url, origin, title, company, first_saved_at
+               FROM jobs ORDER BY first_saved_at DESC, job_key LIMIT ?""",
+            (limit,),
+        )
+
+    def preparation_summary(self, days: int = 7) -> list[dict[str, object]]:
+        """Group AIconnector records by local calendar day, channel and scheduled run."""
+        if isinstance(days, bool) or not isinstance(days, int) or days < 1 or days > MAX_SUMMARY_DAYS:
+            raise JobStoreError(f"days must be between 1 and {MAX_SUMMARY_DAYS}.")
+        rows = self._fetch_all(
+            f"""SELECT j.linkedin_job_id AS job_id, j.title, j.company, j.first_saved_at,
+                       j.preparation_channel, j.preparation_run_id
+                FROM jobs AS j
+                WHERE j.origin='chatgpt' AND {ACTIVE_JOB_FILTER}
+                ORDER BY j.first_saved_at DESC, j.job_key"""
+        )
+        # The system's local zone matches what the user sees in the dashboard.
+        today = datetime.now(timezone.utc).astimezone().date()
+        groups: dict[tuple[str, str, str], dict[str, object]] = {}
+        for row in rows:
+            try:
+                saved = datetime.fromisoformat(str(row["first_saved_at"]))
+            except ValueError:
+                continue
+            if saved.tzinfo is None:
+                saved = saved.replace(tzinfo=timezone.utc)
+            local = saved.astimezone()
+            if (today - local.date()).days >= days:
+                continue
+            channel = str(row.get("preparation_channel") or "") or "legacy"
+            run_id = str(row.get("preparation_run_id") or "")
+            key = (local.date().isoformat(), channel, run_id)
+            group = groups.setdefault(key, {
+                "day": key[0], "channel": channel, "run_id": run_id,
+                "first_saved_local": local.isoformat(timespec="minutes"), "jobs": [],
+            })
+            if local.isoformat(timespec="minutes") < str(group["first_saved_local"]):
+                group["first_saved_local"] = local.isoformat(timespec="minutes")
+            jobs = group["jobs"]
+            assert isinstance(jobs, list)
+            jobs.append({"job_id": row["job_id"], "title": row["title"], "company": row["company"]})
+        result = sorted(groups.values(), key=lambda item: str(item["first_saved_local"]), reverse=True)
+        for group in result:
+            jobs = group["jobs"]
+            assert isinstance(jobs, list)
+            group["count"] = len(jobs)
+        return result
+
     def create_manual_job(
         self,
         description: str,
@@ -876,8 +997,30 @@ class JobStore:
         company_analysis: str = "", personalization_notes: str = "",
         source_references: list[str] | None = None,
         document_contents: dict[str, bytes] | None = None,
+        preparation_channel: str = "",
+        preparation_run_id: str = "",
     ) -> tuple[dict[str, object], bool]:
-        """Persist one prepared ChatGPT opportunity without queueing API generation."""
+        """Persist one externally prepared opportunity without queueing API generation.
+
+        Records come from the MCP save tool (AIconnector space). ``preparation_channel`` is
+        ``scheduled`` or ``chat`` for Claude Code runs and empty for legacy ChatGPT saves.
+        """
+        if preparation_channel is None:
+            preparation_channel = ""
+        if not isinstance(preparation_channel, str) or (
+                preparation_channel.strip() and preparation_channel.strip() not in PREPARATION_CHANNELS):
+            raise JobStoreError("preparation_channel must be scheduled or chat.")
+        preparation_channel = preparation_channel.strip()
+        if preparation_run_id is None:
+            preparation_run_id = ""
+        if not isinstance(preparation_run_id, str):
+            raise JobStoreError("preparation_run_id must be text.")
+        preparation_run_id = preparation_run_id.strip()
+        if preparation_run_id and not PREPARATION_RUN_ID_PATTERN.fullmatch(preparation_run_id):
+            raise JobStoreError("preparation_run_id must be 1-64 letters, digits, dots, colons, dashes or underscores.")
+        if preparation_run_id and preparation_channel != "scheduled":
+            raise JobStoreError("preparation_run_id is only valid for scheduled preparations.")
+        agent_name = "ChatGPT" if not preparation_channel else "AIconnector"
         announcement_url = application_url if job_url is None or (isinstance(job_url, str) and not job_url.strip()) else job_url
         canonical_url = normalize_application_url(announcement_url)
         canonical_application_url = normalize_application_url(application_url)
@@ -938,18 +1081,18 @@ class JobStore:
                 """INSERT INTO jobs (job_key,linkedin_job_id,normalized_url,title,company,location,
                    linkedin_url,description,description_complete,status,first_saved_at,last_seen_at,last_changed_at,
                    suppress_auto_generation,linkedin_saved,source,origin,application_url,application_status,
-                   application_status_updated_at,source_references)
-                   VALUES (?,?,?,?,?,?, ?, ?,1,'NEW',?,?,?,1,0,'manual','chatgpt',?,'NOT_APPLIED','',?)""",
+                   application_status_updated_at,source_references,preparation_channel,preparation_run_id)
+                   VALUES (?,?,?,?,?,?, ?, ?,1,'NEW',?,?,?,1,0,'manual','chatgpt',?,'NOT_APPLIED','',?,?,?)""",
                 (local_id, local_id, canonical_url, clean["title"], clean["company"], clean["location"],
                  canonical_url, clean["description"], now, now, now, canonical_application_url,
-                 json.dumps(references, ensure_ascii=False)),
+                 json.dumps(references, ensure_ascii=False), preparation_channel, preparation_run_id),
             )
             connection.execute(
                 """INSERT INTO job_materials (linkedin_job_id,company_analysis,role_analysis,
                    personalization_notes,cover_letter_text,agent_name,updated_at)
-                   VALUES (?,?,?,?,?,'ChatGPT',?)""",
+                   VALUES (?,?,?,?,?,?,?)""",
                 (local_id, clean["company_analysis"], clean["role_analysis"],
-                 clean["personalization_notes"], clean["cover_letter_text"], now),
+                 clean["personalization_notes"], clean["cover_letter_text"], agent_name, now),
             )
             if documents:
                 data_root = self.database_path.parent.resolve()
@@ -1096,13 +1239,14 @@ class JobStore:
             raise JobStoreError("limit must be between 1 and 1000.")
         if status is not None and status not in JOB_STATUSES:
             raise JobStoreError(f"status must be one of: {', '.join(JOB_STATUSES)}.")
-        if workspace not in (None, "linkedin", "openai"):
-            raise JobStoreError("workspace must be linkedin or openai.")
+        if workspace not in (None, "linkedin", "openai", "aiconnector"):
+            raise JobStoreError("workspace must be linkedin or aiconnector.")
         query = query.strip()
         pattern = f"%{query}%" if query else None
         workspace_filter = ""
         parameters: list[object] = [status, status]
-        if workspace == "openai":
+        # "openai" is the legacy name of the AIconnector space; both read origin='chatgpt' rows.
+        if workspace in ("openai", "aiconnector"):
             workspace_filter = "AND j.origin='chatgpt'"
         elif workspace == "linkedin":
             workspace_filter = "AND j.origin!='chatgpt'"
@@ -1113,6 +1257,7 @@ class JobStore:
                       j.linkedin_saved,
                       j.linkedin_url, j.application_url, j.application_status,
                       j.status, j.first_saved_at, j.last_seen_at, j.last_changed_at,
+                      j.preparation_channel, j.preparation_run_id,
                       substr(j.description, 1, 260) AS description_preview,
                       CASE WHEN m.linkedin_job_id IS NULL THEN 0 ELSE 1 END AS has_materials,
                       CASE WHEN TRIM(COALESCE(m.cover_letter_text,'')) != '' THEN 1 ELSE 0 END AS has_cover_letter,
