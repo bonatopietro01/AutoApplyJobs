@@ -107,7 +107,16 @@ class DashboardHTTPTests(unittest.TestCase):
         self.assertEqual(page.count(b'class="section-disclosure-summary"'), 3)
         detail_actions = page.split(b'id="detail-actions"', 1)[1].split(b"</div>\n          </div>", 1)[0]
         self.assertIn(b'id="mark-application-sent"', detail_actions)
-        self.assertNotIn(b'id="mark-application-sent"', page.split(b'id="application-tracker"', 1)[1].split(b"</div>", 1)[0])
+        # The "Stato candidatura" line was removed; the sent state lives on the button and list dot.
+        self.assertNotIn(b'id="application-tracker"', page)
+        self.assertIn(b'id="requirements-alert"', detail_actions)
+        # Fonte and Sintesi sit side by side in one container and open one at a time.
+        disclosures = page.split(b'id="detail-disclosures"', 1)[1]
+        self.assertLess(disclosures.index(b'id="original-description"'), disclosures.index(b'id="cover-letter-information"'))
+        self.assertEqual(page.count(b'name="detail-panels"'), 2)
+        # The location sits next to the company above the title.
+        header = page.split(b'class="detail-title-block"', 1)[1].split(b"</h2>", 1)[0]
+        self.assertLess(header.index(b'id="detail-location"'), header.index(b'id="detail-title"'))
         app_status, _, app_script = self.request("/app.js")
         self.assertEqual(app_status, 200)
 

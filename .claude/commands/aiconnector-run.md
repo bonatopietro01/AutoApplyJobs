@@ -29,7 +29,7 @@ Argomenti ricevuti: `$ARGUMENTS`
    - chiama `get_cover_letter_context` con titolo, azienda, luogo e descrizione;
    - scrivi la cover letter **sempre in inglese**, seguendo `writing_instructions`. Usa come fatti solo il CV e il contesto confermato; gli `style_examples` servono solo per tono e struttura. Non inventare esperienze, numeri o competenze;
    - scrivi una breve analisi del ruolo, una dell'azienda e le note di personalizzazione;
-   - chiama `save_prepared_job` con: descrizione completa, URL dell'annuncio (`job_url`), URL reale per candidarsi (`application_url`, uguale all'annuncio se non ne esiste uno diverso), fonti consultate in `source_references`, `channel` e, se programmata, `run_id`.
+   - chiama `save_prepared_job` con: descrizione completa, URL dell'annuncio (`job_url`), URL reale per candidarsi (`application_url`, uguale all'annuncio se non ne esiste uno diverso), fonti consultate in `source_references`, `channel` e, se programmata, `run_id`. Compila `application_requirements` con ciò che l'annuncio chiede di inviare oltre a CV e cover letter (es. "un unico PDF con tutti i documenti", "certificato di laurea", "transcript", "referenze", "stipendio atteso in CHF", "stato del permesso di lavoro"); lascialo vuoto se bastano CV e lettera. Per offerte già salvate usa `update_application_requirements`.
 4. Fermati quando hai salvato `max` offerte nuove o quando non trovi altre offerte valide. Non cercare all'infinito: al massimo circa 15 annunci esaminati per esecuzione.
 
 ## Riepilogo finale

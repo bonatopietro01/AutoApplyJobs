@@ -158,6 +158,16 @@ function compareSavedJobs(a, b) {
   return byDate || jobIdentity(a).localeCompare(jobIdentity(b));
 }
 
+function letterProgress(job) {
+  if (job.application_status === "APPLIED") return { state: "sent", label: "Candidatura inviata" };
+  if (job.letter_downloaded_at) return { state: "downloaded", label: "Cover letter scaricata" };
+  return { state: "pending", label: "Cover letter non ancora scaricata" };
+}
+
+function applicationRequirements(job) {
+  return Array.isArray(job?.application_requirements) ? job.application_requirements.filter(Boolean) : [];
+}
+
 function preparationChannel(job) {
   return ["scheduled", "chat"].includes(job.preparation_channel) ? job.preparation_channel : "legacy";
 }
@@ -322,23 +332,40 @@ function renderJobs() {
     const row = element("button", `job-row${selected ? " selected" : ""}`);
     row.type = "button";
     row.setAttribute("aria-current", selected ? "true" : "false");
+    const prepared = job.origin === "chatgpt";
     const top = element("span", "job-row-top");
     top.append(element("h3", "", job.title || "Ruolo non disponibile"));
-    const badge = element("span", "status-badge", displayStatus(job.status));
-    badge.dataset.status = job.status;
-    top.append(badge);
-    row.append(top);
-    row.append(element("p", "job-row-company", job.company || "Azienda non indicata"));
-    if (job.origin === "chatgpt") {
-      const channel = preparationChannel(job);
-      const sourceBadge = element("span", "job-source-badge", channelLabel(channel));
-      sourceBadge.dataset.channel = channel;
-      row.append(sourceBadge);
+    if (prepared) {
+      // Prepared letters: a dot replaces the "Da valutare" badge (yellow = not downloaded,
+      // green = downloaded, green with check = application sent).
+      const progress = letterProgress(job);
+      const dot = element("span", "letter-progress-dot", progress.state === "sent" ? "✓" : "");
+      dot.dataset.progress = progress.state;
+      dot.title = progress.label;
+      dot.setAttribute("role", "img");
+      dot.setAttribute("aria-label", progress.label);
+      top.append(dot);
+    } else {
+      const badge = element("span", "status-badge", displayStatus(job.status));
+      badge.dataset.status = job.status;
+      top.append(badge);
     }
-    else if (job.source === "manual") row.append(element("span", "job-source-badge", "Inserita manualmente"));
-    const generation = element("span", "job-generation", displayGeneration(job.generation));
-    generation.dataset.state = job.generation?.state || "PENDING";
-    row.append(generation);
+    row.append(top);
+    const company = element("p", "job-row-company");
+    company.append(element("span", "job-row-company-name", job.company || "Azienda non indicata"));
+    if (prepared) {
+      const channel = preparationChannel(job);
+      const channelTag = element("span", "job-row-channel", channelLabel(channel));
+      channelTag.dataset.channel = channel;
+      company.append(channelTag);
+    }
+    row.append(company);
+    if (!prepared) {
+      if (job.source === "manual") row.append(element("span", "job-source-badge", "Inserita manualmente"));
+      const generation = element("span", "job-generation", displayGeneration(job.generation));
+      generation.dataset.state = job.generation?.state || "PENDING";
+      row.append(generation);
+    }
     const bottom = element("span", "job-row-bottom");
     bottom.append(element("span", "job-row-location", job.location || "Sede non indicata"));
     const date = savedDate(job.first_saved_at);
@@ -531,10 +558,11 @@ function renderDetail(scroll = false) {
   byId("job-detail").classList.remove("hidden");
   byId("detail-company").textContent = job.company || "Azienda non indicata";
   byId("detail-title").textContent = job.title || "Ruolo non disponibile";
-  byId("detail-location").textContent = job.location || "Sede non indicata";
+  byId("detail-location").textContent = job.location ? ` · ${job.location}` : " · Sede non indicata";
   const status = byId("detail-status");
   status.textContent = displayStatus(job.status);
   status.dataset.status = job.status;
+  status.classList.toggle("hidden", job.origin === "chatgpt");
   const generationStatus = byId("generation-detail-status");
   generationStatus.textContent = displayGeneration(generation)
     + (generation?.error_code === "auto_age_limit" && generation?.stage ? ` · ${generation.stage}` : "")
@@ -542,6 +570,8 @@ function renderDetail(scroll = false) {
     + (generation?.state === "ERROR" && generation.error_request_id
       ? ` · ID diagnostica: ${generation.error_request_id}` : "");
   generationStatus.classList.toggle("is-error", generation?.state === "ERROR");
+  // "Da rivedere"/"pronta" are noise under the announcement: show the line only for real problems.
+  generationStatus.classList.toggle("hidden", !["ERROR", "STALE"].includes(generation?.state));
   const preparedExternally = job.origin === "chatgpt";
   byId("regenerate-job").disabled = preparedExternally || generation?.state === "RUNNING";
   const isDraft = String(generation?.gaps || "").includes("Bozza automatica senza revisione AI");
@@ -577,10 +607,10 @@ function renderDetail(scroll = false) {
     applicationLink.classList.add("hidden");
   }
   const applicationSent = job.application_status === "APPLIED";
-  byId("application-status-label").textContent = `Stato candidatura: ${applicationSent ? "inviata" : job.application_status === "REJECTED" ? "rifiutata" : "non inviata"}`;
   byId("mark-application-sent").disabled = applicationSent;
   byId("mark-application-sent").textContent = applicationSent ? "Inviata ✓" : "Segna inviata";
   byId("mark-application-sent").title = applicationSent ? "Candidatura inviata" : "Segna come inviata";
+  renderRequirements(job);
   if (!state.dirty) {
   setCopy("company-analysis", materials?.company_analysis, "L’analisi aziendale apparirà qui quando importerai il risultato dell’agente.");
   setCopy("personalization-notes", materials?.personalization_notes, "Qui vedrai perché la lettera è stata adattata a questa azienda e a questo ruolo.");
@@ -611,6 +641,66 @@ function renderDetail(scroll = false) {
   byId("materials-feedback").className = "inline-feedback";
   }
   if (scroll && !state.dirty) byId("detail-area").scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function renderRequirements(job) {
+  const requirements = applicationRequirements(job);
+  const alert = byId("requirements-alert");
+  alert.classList.toggle("hidden", !requirements.length);
+  alert.title = requirements.length
+    ? `Da inviare oltre a CV e cover letter: ${requirements.join("; ")}`
+    : "Da inviare oltre a CV e cover letter";
+  const list = byId("requirements-list");
+  list.replaceChildren(...requirements.map((item) => element("li", "", item)));
+  if (!requirements.length) list.append(element("li", "requirements-empty", "Solo CV e cover letter."));
+  byId("requirements-editor").value = requirements.join("\n");
+  if (!requirements.length) closeRequirements();
+}
+
+function openRequirements() {
+  byId("requirements-popover").classList.remove("hidden");
+  byId("requirements-alert").setAttribute("aria-expanded", "true");
+}
+
+function closeRequirements() {
+  byId("requirements-popover").classList.add("hidden");
+  byId("requirements-alert").setAttribute("aria-expanded", "false");
+}
+
+async function saveRequirements() {
+  const jobId = state.selectedId;
+  if (!jobId) return;
+  const requirements = byId("requirements-editor").value.split("\n").map((line) => line.trim()).filter(Boolean);
+  try {
+    const result = await request(`/api/jobs/${encodeURIComponent(jobId)}/application-requirements`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ requirements }),
+    });
+    if (state.detail?.job && jobIdentity(state.detail.job) === jobId) {
+      state.detail.job.application_requirements = result.job.application_requirements;
+      renderRequirements(state.detail.job);
+    }
+    const listed = state.jobs.find((item) => jobIdentity(item) === jobId);
+    if (listed) listed.application_requirements = result.job.application_requirements;
+    showToast(requirements.length ? "Documenti da inviare aggiornati." : "Rimosso: bastano CV e cover letter.");
+  } catch (error) {
+    showToast(error, true);
+  }
+}
+
+async function recordLetterDownloaded(jobId) {
+  if (!jobId) return;
+  try {
+    const result = await request(`/api/jobs/${encodeURIComponent(jobId)}/letter-downloaded`, { method: "POST" });
+    const downloadedAt = result?.job?.letter_downloaded_at || new Date().toISOString();
+    const listed = state.jobs.find((item) => jobIdentity(item) === jobId);
+    if (listed) listed.letter_downloaded_at = downloadedAt;
+    if (state.detail?.job && jobIdentity(state.detail.job) === jobId) state.detail.job.letter_downloaded_at = downloadedAt;
+    renderJobs();
+  } catch {
+    // The file is already delivered; a missing download mark only affects the list dot.
+  }
 }
 
 function renderLaya(result) {
@@ -799,7 +889,7 @@ function renderFiles(letters) {
     card.append(icon);
     const meta = element("div", "file-meta");
     meta.append(element("strong", "", `Cover letter · v${String(letter.version).padStart(2, "0")}`));
-    meta.append(element("span", "", `${letter.original_filename} · ${shortDate(letter.created_at)}`));
+    meta.append(element("span", "", `${letter.download_filename || letter.original_filename} · ${shortDate(letter.created_at)}`));
     card.append(meta);
     const actions = element("div", "file-actions");
     const baseUrl = `/api/letters/${letter.id}/file`;
@@ -1028,10 +1118,15 @@ async function exportEditedLetter(fileFormat = "pdf") {
       throw new Error(payload.error || "Esportazione non riuscita; testo conservato.");
     }
     const blob = await response.blob();
-    const job = state.detail?.job || state.jobs.find((item) => jobIdentity(item) === jobId) || {};
-    const filename = jobDocumentBaseName(job) + "." + fileFormat;
-    await deliverDocument(blob, filename, job);
+    // The export archived a new version: reload first so its readable name is known.
     state.detail = await request("/api/jobs/" + encodeURIComponent(jobId));
+    const job = state.detail?.job || state.jobs.find((item) => jobIdentity(item) === jobId) || {};
+    const newest = (state.detail.cover_letters || [])
+      .filter((letter) => String(letter.file_format).toLowerCase() === fileFormat)
+      .sort((a, b) => Number(b.version) - Number(a.version) || Number(b.id) - Number(a.id))[0];
+    const filename = newest?.download_filename || jobDocumentBaseName(job) + "." + fileFormat;
+    await deliverDocument(blob, filename, job);
+    await recordLetterDownloaded(jobId);
     renderFiles(state.detail.cover_letters || []);
   } catch (error) {
     showToast(error, true);
@@ -1288,8 +1383,9 @@ async function downloadLetter(letter) {
   const blob = await response.blob();
   const format = String(letter.file_format).toLowerCase();
   const job = state.detail?.job || state.jobs.find((item) => jobIdentity(item) === state.selectedId) || {};
-  const filename = jobDocumentBaseName(job) + "." + format;
+  const filename = letter.download_filename || jobDocumentBaseName(job) + "." + format;
   await deliverDocument(blob, filename, job);
+  await recordLetterDownloaded(jobIdentity(job) || state.selectedId);
 }
 
 function updateAIOverview(result) {
@@ -2499,6 +2595,24 @@ function initializeSettingsAccordions() {
 }
 
 byId("sync-button").addEventListener("click", startLinkedInSync);
+byId("requirements-alert").addEventListener("click", (event) => {
+  event.stopPropagation();
+  if (byId("requirements-popover").classList.contains("hidden")) openRequirements();
+  else closeRequirements();
+});
+byId("requirements-close").addEventListener("click", closeRequirements);
+byId("requirements-save").addEventListener("click", () => void saveRequirements());
+document.addEventListener("click", (event) => {
+  const popover = byId("requirements-popover");
+  if (!popover.classList.contains("hidden") && !event.target.closest(".requirements-action")) closeRequirements();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !byId("requirements-popover").classList.contains("hidden")) {
+    closeRequirements();
+    byId("requirements-alert").focus();
+  }
+});
+
 for (const button of document.querySelectorAll(".workspace-choice")) {
   button.addEventListener("click", () => void switchWorkspace(button.dataset.workspace));
 }

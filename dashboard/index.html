@@ -87,9 +87,8 @@
         <article class="job-detail hidden" id="job-detail">
           <div class="detail-header">
             <div class="detail-title-block">
-              <p class="eyebrow" id="detail-company"></p>
+              <p class="eyebrow detail-company-line"><span id="detail-company"></span><span class="detail-location" id="detail-location"></span></p>
               <h2 id="detail-title"></h2>
-              <p class="detail-location" id="detail-location"></p>
             </div>
             <div class="detail-actions" id="detail-actions">
               <span class="status-badge" id="detail-status"></span>
@@ -103,18 +102,30 @@
                 Candidatura <span aria-hidden="true">↗</span>
               </a>
               <button class="button button-outline application-sent-button" id="mark-application-sent" type="button" title="Segna come inviata">Segna inviata</button>
+              <div class="requirements-action">
+                <button class="requirements-alert hidden" id="requirements-alert" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="requirements-popover" title="Da inviare oltre a CV e cover letter">!</button>
+                <div class="requirements-popover hidden" id="requirements-popover" role="dialog" aria-labelledby="requirements-title">
+                  <p class="eyebrow">OLTRE A CV E COVER LETTER</p>
+                  <strong id="requirements-title">Cosa devi inviare</strong>
+                  <ul class="requirements-list" id="requirements-list"></ul>
+                  <label class="field-label" for="requirements-editor">Modifica (un documento per riga)</label>
+                  <textarea id="requirements-editor" rows="4" placeholder="Es. Certificato di laurea"></textarea>
+                  <div class="requirements-popover-actions">
+                    <button class="button button-quiet" id="requirements-close" type="button">Chiudi</button>
+                    <button class="button button-primary" id="requirements-save" type="button">Salva</button>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
-          <div class="application-tracker" id="application-tracker">
-            <span id="application-status-label">Stato candidatura: non inviata</span>
-          </div>
-          <details class="content-card original-description">
-            <summary><span><span class="eyebrow">FONTE</span><strong>Descrizione completa dell’annuncio</strong></span><span class="disclosure-label">Mostra</span></summary>
+          <div class="detail-disclosures" id="detail-disclosures">
+          <details class="content-card original-description" id="original-description" name="detail-panels">
+            <summary><span class="card-heading"><span class="card-icon source-icon" aria-hidden="true">⧉</span><span><span class="eyebrow">FONTE</span><strong>Descrizione completa dell’annuncio</strong></span></span><span class="disclosure-label">Mostra</span></summary>
             <pre id="job-description"></pre>
           </details>
-          <p class="generation-detail-status" id="generation-detail-status" role="status"></p>
-          <details class="content-card cover-letter-information" id="cover-letter-information">
-            <summary class="cover-letter-information-summary"><span class="card-heading"><span class="card-icon letter-icon" aria-hidden="true">✎</span><span><span class="eyebrow">SINTESI E PERSONALIZZAZIONE</span><strong id="cover-letter-information-title">Informazioni cover letter</strong></span></span><span class="disclosure-label">Mostra</span></summary>
+          <details class="content-card cover-letter-information" id="cover-letter-information" name="detail-panels">
+            <summary class="cover-letter-information-summary"><span class="card-heading"><span class="card-icon summary-icon" aria-hidden="true">✦</span><span><span class="eyebrow">SINTESI E PERSONALIZZAZIONE</span><strong id="cover-letter-information-title">Informazioni cover letter</strong></span></span><span class="disclosure-label">Mostra</span></summary>
+            <div class="disclosure-panel">
             <details class="content-card laya-card">
               <summary class="section-disclosure-summary">
                 <span class="eyebrow">VALUTAZIONE LOCALE</span><strong>Decisioni Laya</strong>
@@ -150,7 +161,10 @@
                 <p class="generation-gaps hidden" id="generation-gaps"></p>
               </div>
             </details>
+            </div>
           </details>
+          </div>
+          <p class="generation-detail-status hidden" id="generation-detail-status" role="status"></p>
 
           <section class="content-card letter-card">
             <div class="letter-heading">

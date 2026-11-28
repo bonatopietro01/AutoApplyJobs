@@ -155,7 +155,9 @@ class MCPServerTests(unittest.TestCase):
                     self.assertEqual(
                         {tool.name for tool in tools.tools},
                         {"get_new_jobs", "get_saved_jobs", "get_job", "search_jobs", "mark_processed",
-                         "get_cover_letter_context", "check_prepared_job_url", "save_prepared_job"},
+                         "get_cover_letter_context", "check_prepared_job_url", "save_prepared_job",
+                         "get_job_search_criteria", "list_known_job_urls", "get_preparation_summary",
+                         "update_application_requirements"},
                     )
 
                     new_jobs = await client.call_tool("get_new_jobs", {})

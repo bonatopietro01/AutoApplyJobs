@@ -118,7 +118,38 @@ def _serialize_row(row: sqlite3.Row) -> dict[str, object]:
         result["has_materials"] = bool(result["has_materials"])
     if "linkedin_saved" in result:
         result["linkedin_saved"] = bool(result["linkedin_saved"])
+    if "application_requirements" in result:
+        try:
+            parsed = json.loads(result["application_requirements"] or "[]")
+        except (TypeError, ValueError):
+            parsed = []
+        result["application_requirements"] = [str(item) for item in parsed] if isinstance(parsed, list) else []
     return result
+
+
+MAX_APPLICATION_REQUIREMENTS = 15
+MAX_APPLICATION_REQUIREMENT_CHARS = 300
+
+
+def normalize_application_requirements(value: object) -> list[str]:
+    """Validate the list of documents to send besides the CV and cover letter."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise JobStoreError("application_requirements must be a list of short texts.")
+    items: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise JobStoreError("application_requirements must contain only text.")
+        text = " ".join(item.split())
+        if len(text) > MAX_APPLICATION_REQUIREMENT_CHARS:
+            raise JobStoreError(
+                f"Each application requirement must be at most {MAX_APPLICATION_REQUIREMENT_CHARS} characters.")
+        if text and text.casefold() not in {existing.casefold() for existing in items}:
+            items.append(text)
+    if len(items) > MAX_APPLICATION_REQUIREMENTS:
+        raise JobStoreError(f"At most {MAX_APPLICATION_REQUIREMENTS} application requirements are allowed.")
+    return items
 
 
 class JobStore:
@@ -162,7 +193,9 @@ class JobStore:
                     application_status_updated_at TEXT NOT NULL DEFAULT '',
                     source_references TEXT NOT NULL DEFAULT '[]',
                     preparation_channel TEXT NOT NULL DEFAULT '',
-                    preparation_run_id TEXT NOT NULL DEFAULT ''
+                    preparation_run_id TEXT NOT NULL DEFAULT '',
+                    application_requirements TEXT NOT NULL DEFAULT '[]',
+                    letter_downloaded_at TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_jobs_status_first_saved
                     ON jobs(status, first_saved_at DESC);
@@ -232,6 +265,9 @@ class JobStore:
                 # AIconnector metadata: additive, empty for every pre-existing record.
                 "preparation_channel": "TEXT NOT NULL DEFAULT ''",
                 "preparation_run_id": "TEXT NOT NULL DEFAULT ''",
+                # Extra documents to send besides CV and letter, and the last letter download.
+                "application_requirements": "TEXT NOT NULL DEFAULT '[]'",
+                "letter_downloaded_at": "TEXT NOT NULL DEFAULT ''",
             }
             for name, definition in migrations.items():
                 if name not in job_columns:
@@ -294,14 +330,16 @@ class JobStore:
                     application_status_updated_at TEXT NOT NULL DEFAULT '',
                     source_references TEXT NOT NULL DEFAULT '[]',
                     preparation_channel TEXT NOT NULL DEFAULT '',
-                    preparation_run_id TEXT NOT NULL DEFAULT ''
+                    preparation_run_id TEXT NOT NULL DEFAULT '',
+                    application_requirements TEXT NOT NULL DEFAULT '[]',
+                    letter_downloaded_at TEXT NOT NULL DEFAULT ''
                 )""")
                 columns = (
                     "job_key,linkedin_job_id,normalized_url,title,company,location,linkedin_url,description,"
                     "description_complete,status,first_saved_at,last_seen_at,last_changed_at,"
                     "suppress_auto_generation,linkedin_saved,source,source_fingerprint,origin,application_url,"
                     "application_status,application_status_updated_at,source_references,"
-                    "preparation_channel,preparation_run_id"
+                    "preparation_channel,preparation_run_id,application_requirements,letter_downloaded_at"
                 )
                 connection.execute(
                     f"INSERT INTO jobs_origin_migration ({columns}) SELECT {columns} FROM jobs"
@@ -999,6 +1037,7 @@ class JobStore:
         document_contents: dict[str, bytes] | None = None,
         preparation_channel: str = "",
         preparation_run_id: str = "",
+        application_requirements: list[str] | None = None,
     ) -> tuple[dict[str, object], bool]:
         """Persist one externally prepared opportunity without queueing API generation.
 
@@ -1011,6 +1050,7 @@ class JobStore:
                 preparation_channel.strip() and preparation_channel.strip() not in PREPARATION_CHANNELS):
             raise JobStoreError("preparation_channel must be scheduled or chat.")
         preparation_channel = preparation_channel.strip()
+        requirements = normalize_application_requirements(application_requirements)
         if preparation_run_id is None:
             preparation_run_id = ""
         if not isinstance(preparation_run_id, str):
@@ -1081,11 +1121,13 @@ class JobStore:
                 """INSERT INTO jobs (job_key,linkedin_job_id,normalized_url,title,company,location,
                    linkedin_url,description,description_complete,status,first_saved_at,last_seen_at,last_changed_at,
                    suppress_auto_generation,linkedin_saved,source,origin,application_url,application_status,
-                   application_status_updated_at,source_references,preparation_channel,preparation_run_id)
-                   VALUES (?,?,?,?,?,?, ?, ?,1,'NEW',?,?,?,1,0,'manual','chatgpt',?,'NOT_APPLIED','',?,?,?)""",
+                   application_status_updated_at,source_references,preparation_channel,preparation_run_id,
+                   application_requirements)
+                   VALUES (?,?,?,?,?,?, ?, ?,1,'NEW',?,?,?,1,0,'manual','chatgpt',?,'NOT_APPLIED','',?,?,?,?)""",
                 (local_id, local_id, canonical_url, clean["title"], clean["company"], clean["location"],
                  canonical_url, clean["description"], now, now, now, canonical_application_url,
-                 json.dumps(references, ensure_ascii=False), preparation_channel, preparation_run_id),
+                 json.dumps(references, ensure_ascii=False), preparation_channel, preparation_run_id,
+                 json.dumps(requirements, ensure_ascii=False)),
             )
             connection.execute(
                 """INSERT INTO job_materials (linkedin_job_id,company_analysis,role_analysis,
@@ -1158,6 +1200,36 @@ class JobStore:
             row = connection.execute("SELECT * FROM jobs WHERE linkedin_job_id=? OR job_key=?", (job_id, job_id)).fetchone()
             assert row is not None
             return _serialize_row(row)
+        finally:
+            connection.close()
+
+    def set_application_requirements(self, job_id: str, requirements: list[str]) -> dict[str, object]:
+        """Replace the extra documents to send for one job (an empty list clears them)."""
+        clean = normalize_application_requirements(requirements)
+        connection = self._connection()
+        try:
+            cursor = connection.execute(
+                "UPDATE jobs SET application_requirements=? WHERE linkedin_job_id=? OR job_key=?",
+                (json.dumps(clean, ensure_ascii=False), job_id, job_id),
+            )
+            if cursor.rowcount == 0:
+                raise JobStoreError(f"No saved job found with ID {job_id}.")
+            connection.commit()
+            row = connection.execute("SELECT * FROM jobs WHERE linkedin_job_id=? OR job_key=?", (job_id, job_id)).fetchone()
+            assert row is not None
+            return _serialize_row(row)
+        finally:
+            connection.close()
+
+    def mark_letter_downloaded(self, job_id: str) -> None:
+        """Record that a cover-letter file of this job was downloaded or exported."""
+        connection = self._connection()
+        try:
+            connection.execute(
+                "UPDATE jobs SET letter_downloaded_at=? WHERE linkedin_job_id=? OR job_key=?",
+                (_utc_now(), job_id, job_id),
+            )
+            connection.commit()
         finally:
             connection.close()
 
@@ -1258,6 +1330,7 @@ class JobStore:
                       j.linkedin_url, j.application_url, j.application_status,
                       j.status, j.first_saved_at, j.last_seen_at, j.last_changed_at,
                       j.preparation_channel, j.preparation_run_id,
+                      j.application_requirements, j.letter_downloaded_at,
                       substr(j.description, 1, 260) AS description_preview,
                       CASE WHEN m.linkedin_job_id IS NULL THEN 0 ELSE 1 END AS has_materials,
                       CASE WHEN TRIM(COALESCE(m.cover_letter_text,'')) != '' THEN 1 ELSE 0 END AS has_cover_letter,

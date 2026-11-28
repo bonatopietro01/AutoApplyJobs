@@ -235,12 +235,16 @@ def create_server(
         role_analysis: str = "", company_analysis: str = "",
         personalization_notes: str = "", source_references: list[str] | None = None,
         channel: str = "", run_id: str = "",
+        application_requirements: list[str] | None = None,
     ) -> dict[str, Any]:
         """Save one complete prepared opportunity and its local PDF/DOCX without API generation.
 
         Claude Code (AIconnector) must pass channel "scheduled" with its run_id for the programmed run,
         or "chat" for a request made in conversation. An empty channel keeps the legacy ChatGPT label.
         The record appears in the dashboard space AIconnector.
+        application_requirements lists what must be sent besides the CV and this cover letter
+        (e.g. "single PDF with all documents", "degree certificate", "transcripts", "references",
+        "expected salary in CHF", "work permit status"); leave it empty when only CV + letter are needed.
         """
         if not isinstance(channel, str) or (channel.strip() and channel.strip() not in PREPARATION_CHANNELS):
             raise ToolError("channel must be scheduled or chat (empty only for legacy ChatGPT saves).")
@@ -292,6 +296,7 @@ def create_server(
                 personalization_notes=personalization_notes, source_references=source_references,
                 document_contents={"pdf": pdf, "docx": docx},
                 preparation_channel=channel.strip(), preparation_run_id=run_id.strip(),
+                application_requirements=application_requirements,
             )
         except JobStoreError as error:
             raise ToolError(str(error)) from error
@@ -303,6 +308,20 @@ def create_server(
         bundle = job_store.get_job_bundle(str(job["linkedin_job_id"]))
         return {"success": True, "created": True, "job": job,
                 "files": bundle["cover_letters"] if bundle else []}
+
+    @server.tool(structured_output=True)
+    def update_application_requirements(job_id: str, requirements: list[str]) -> dict[str, Any]:
+        """Replace what must be sent besides the CV and cover letter for one saved job.
+
+        Pass an empty list when only CV and cover letter are needed. The dashboard shows a red "!"
+        next to the job actions when this list is not empty.
+        """
+        try:
+            job = job_store.set_application_requirements(job_id, requirements)
+        except JobStoreError as error:
+            raise ToolError(str(error)) from error
+        return {"success": True, "job_id": job["linkedin_job_id"],
+                "application_requirements": job["application_requirements"]}
 
     return server
 

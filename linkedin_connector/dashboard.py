@@ -38,6 +38,7 @@ from linkedin_connector.database import JobStore, JobStoreError
 from linkedin_connector.generation import GenerationCoordinator
 from linkedin_connector.generation_store import GenerationStore
 from linkedin_connector.letter_documents import render_letter_documents, render_letter_document
+from linkedin_connector.letter_filenames import assign_download_filenames, candidate_name_from_context
 from linkedin_connector.observability import (
     MAX_LOG_LIMIT,
     LogQueryError,
@@ -799,6 +800,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             raise DashboardRequestError("Il file o il contenuto supera il limite consentito.", 413)
         return self.rfile.read(length)
 
+    def _letter_download_names(self, job: dict[str, object], letters: list[dict[str, object]]) -> dict[int, str]:
+        """Readable download names: <Position>_CoverLetter_<Name>_<MMYY>.<ext>."""
+        name = candidate_name_from_context(self.server.user_profile_directory / "CANDIDATE_CONTEXT.md")
+        return assign_download_filenames(str(job.get("title") or ""), name, letters)
+
     def _add_letter_as_example(self, job_id: str, letter: str) -> tuple[bool, str]:
         """Save a well-rated letter as a style example; never raises."""
         valid, reason = looks_like_cover_letter(letter)
@@ -1103,6 +1109,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 if materials.get("cover_letter_text"):
                     self.server.generation_tasks.ensure_current_version(
                         job_match.group(1), str(materials["cover_letter_text"]))
+                download_names = self._letter_download_names(bundle["job"], bundle.get("cover_letters", []))
+                for letter in bundle.get("cover_letters", []):
+                    letter["download_filename"] = download_names.get(int(letter["id"]), "")
                 bundle["research"] = self.server.application_data.get_research(job_match.group(1))
                 if bundle["research"]:
                     cached_pages = self.server.application_data.get_research_pages(
@@ -1140,6 +1149,15 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             download = parse_qs(request.query).get("download", [""])[0] == "1"
             disposition = "attachment" if download or file_format == "docx" else "inline"
             safe_name = f"cover-letter-v{int(record['version']):02d}.{file_format}"
+            try:
+                owner = self.server.store.get_job_bundle(str(record["linkedin_job_id"]))
+                if owner is not None:
+                    safe_name = self._letter_download_names(
+                        owner["job"], owner.get("cover_letters", [])).get(int(record["id"]), safe_name)
+                    if download:
+                        self.server.store.mark_letter_downloaded(str(record["linkedin_job_id"]))
+            except (sqlite3.Error, JobStoreError, ValueError):
+                pass
             self._send_headers(200, media_type, len(contents))
             self.send_header(
                 "Content-Disposition",
@@ -1459,6 +1477,41 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._error("Impossibile salvare l’offerta nel database locale.", 500)
                 return
             self._send_json(201 if created else 200, {"created": created, "job": job})
+            return
+
+        downloaded_match = re.fullmatch(rf"/api/jobs/({JOB_ID_ROUTE})/letter-downloaded", request.path)
+        if downloaded_match:
+            try:
+                if self.server.store.get_job(downloaded_match.group(1)) is None:
+                    raise JobStoreError("No saved job found.")
+                self.server.store.mark_letter_downloaded(downloaded_match.group(1))
+            except JobStoreError as error:
+                self._error(str(error), 404)
+                return
+            job = self.server.store.get_job(downloaded_match.group(1))
+            self._send_json(200, {"job": job})
+            return
+
+        requirements_match = re.fullmatch(rf"/api/jobs/({JOB_ID_ROUTE})/application-requirements", request.path)
+        if requirements_match:
+            try:
+                if self.headers.get_content_type() != "application/json":
+                    raise DashboardRequestError("Il contenuto deve essere JSON.", 415)
+                payload = json.loads(self._read_body(20_000).decode("utf-8"))
+                if not isinstance(payload, dict) or not isinstance(payload.get("requirements"), list):
+                    raise DashboardRequestError("Invia un elenco 'requirements'.")
+                job = self.server.store.set_application_requirements(
+                    requirements_match.group(1), payload["requirements"])
+            except DashboardRequestError as error:
+                self._error(str(error), error.status)
+                return
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._error("JSON non valido.")
+                return
+            except JobStoreError as error:
+                self._error(str(error), 404 if str(error).startswith("No saved job") else 400)
+                return
+            self._send_json(200, {"job": job})
             return
 
         application_status_match = re.fullmatch(rf"/api/jobs/({JOB_ID_ROUTE})/application-status", request.path)
