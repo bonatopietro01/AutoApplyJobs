@@ -111,7 +111,8 @@ function displayGeneration(task) {
     PENDING: task.stage ? `In attesa · ${task.stage}` : "In attesa",
     RUNNING: task.stage ? `In analisi · ${task.stage}` : "In analisi",
     READY: "Cover letter pronta", REVIEW: "Da rivedere", ERROR: "Errore",
-    STALE: task.error_code === "auto_age_limit" ? "Saltato · oltre soglia"
+    STALE: task.error_code === "stopped_by_user" ? "Fermata"
+      : task.error_code === "auto_age_limit" ? "Saltato · oltre soglia"
       : task.error_code === "age_unverified" ? "Da verificare · data assente" : "Da aggiornare",
     MANUAL: "Risultato manuale",
   };
@@ -1121,7 +1122,63 @@ async function downloadLetter(letter) {
   await deliverDocument(blob, filename, job);
 }
 
+function renderGenerationQueue(queue) {
+  const counts = queue?.counts || {};
+  const running = Number(counts.running || 0);
+  const queued = Number(counts.queued || 0);
+  const active = running + queued > 0;
+  const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
+  byId("generation-queue-panel").classList.toggle("hidden", !active);
+  byId("generation-pill").classList.toggle("hidden", !active);
+  if (!active) return;
+  byId("generation-pill-text").textContent = `${plural(running, "in creazione", "in creazione")} · ${plural(queued, "in coda", "in coda")}`;
+  byId("generation-queue-summary").textContent = running
+    ? `Sto creando ${plural(running, "cover letter", "cover letter")}`
+    : "Cover letter in coda, in attesa di avvio";
+  byId("generation-queue-counts").textContent =
+    `${running} in creazione · ${queued} in coda · ${Number(counts.new || 0)} nuove · ${Number(counts.regenerate || 0)} da rifare`;
+  const list = byId("generation-queue-list");
+  list.replaceChildren(...(queue.items || []).map((item) => {
+    const li = document.createElement("li");
+    const kind = document.createElement("span");
+    kind.className = "queue-kind";
+    kind.textContent = item.kind === "regenerate" ? "Da rifare" : "Nuova";
+    const status = item.state === "RUNNING" ? `in creazione${item.stage ? ` · ${item.stage}` : ""}` : "in coda";
+    li.append(kind, `${item.title || "Posizione"} — ${item.company || ""} (${status})`);
+    return li;
+  }));
+  const hidden = Number(queue.total || 0) - (queue.items || []).length;
+  if (hidden > 0) {
+    const li = document.createElement("li");
+    li.textContent = `…e altre ${hidden}`;
+    list.append(li);
+  }
+}
+
+async function stopGeneration() {
+  if (!window.confirm("Fermare la creazione delle cover letter? La coda verrà svuotata e quella in corso si interromperà al passaggio successivo. Le lettere già create restano.")) return;
+  const button = byId("stop-generation");
+  button.disabled = true;
+  try {
+    const result = await request("/api/ai/stop", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: "{}",
+    });
+    const stopped = result.stopped || {};
+    clearInterval(state.bulkPollTimer);
+    byId("cancel-bulk-regeneration").classList.add("hidden");
+    renderGenerationQueue(result.queue);
+    showToast(`Creazione fermata: ${Number(stopped.running || 0)} interrotte, ${Number(stopped.queued || 0)} tolte dalla coda.`);
+    lastGenerationSignature = "";
+    await refreshGenerationStatus();
+  } catch (error) {
+    showToast(error, true);
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function updateAIOverview(result) {
+  renderGenerationQueue(result?.queue);
   const counts = result?.summary?.counts || {};
   const waiting = Number(counts.PENDING || 0);
   const running = Number(counts.RUNNING || 0);
@@ -1327,7 +1384,21 @@ function renderSavedSyncReport(report, lastSuccessfulAt = null) {
 
 async function loadSavedSyncReport() {
   try {
-    const result = await request("/api/sync/status");
+    let result = await request("/api/sync/status");
+    if (result.running && !byId("recover-saved-jobs").disabled) {
+      byId("recover-saved-jobs").disabled = true;
+      byId("saved-recovery-loading").classList.remove("hidden");
+      try {
+        while (result.running) {
+          await new Promise((resolve) => setTimeout(resolve, 1500));
+          result = await request("/api/sync/status");
+        }
+      } finally {
+        byId("recover-saved-jobs").disabled = false;
+        byId("saved-recovery-loading").classList.add("hidden");
+      }
+      await loadJobs();
+    }
     renderSavedSyncReport(result.last_report || result.report, result.last_successful_full_sync_at);
   } catch (_) {
     // A report read failure should not prevent the dashboard from loading.
@@ -1342,6 +1413,7 @@ async function recoverSavedJobs() {
   );
   if (!confirmed) return;
   button.disabled = true;
+  byId("saved-recovery-loading").classList.remove("hidden");
   feedback.className = "inline-feedback";
   feedback.textContent = "Lettura completa dell’elenco Salvati in corso…";
   try {
@@ -1372,6 +1444,7 @@ async function recoverSavedJobs() {
     showToast(error, true);
   } finally {
     button.disabled = false;
+    byId("saved-recovery-loading").classList.add("hidden");
   }
 }
 
@@ -1392,6 +1465,7 @@ async function confirmBulkRegeneration() {
     byId("confirm-bulk-regeneration").classList.add("hidden");
     byId("cancel-bulk-regeneration").classList.remove("hidden");
     await refreshBulkRegeneration();
+    refreshGenerationStatus().catch(() => {});
     clearInterval(state.bulkPollTimer);
     state.bulkPollTimer = window.setInterval(() => refreshBulkRegeneration().catch(() => {}), 2500);
     showToast("Rigenerazione confermata: la coda rispetterà i limiti giornalieri.");
@@ -1683,7 +1757,7 @@ let lastGenerationSignature = "";
 async function refreshGenerationStatus() {
   const result = await request("/api/ai/status");
   updateAIOverview(result);
-  const signature = JSON.stringify(result.summary);
+  const signature = JSON.stringify([result.summary?.counts, result.queue?.counts]);
   if (signature === lastGenerationSignature && !Number(result.summary?.counts?.RUNNING || 0)) return;
   lastGenerationSignature = signature;
   const params = new URLSearchParams();
@@ -2390,6 +2464,8 @@ byId("bulk-regeneration-scope").addEventListener("change", invalidateBulkPreview
 byId("recover-saved-jobs").addEventListener("click", recoverSavedJobs);
 byId("confirm-bulk-regeneration").addEventListener("click", confirmBulkRegeneration);
 byId("cancel-bulk-regeneration").addEventListener("click", cancelBulkRegeneration);
+byId("stop-generation").addEventListener("click", stopGeneration);
+byId("generation-pill").addEventListener("click", () => byId("settings-button").click());
 byId("refresh-company-research").addEventListener("click", refreshCompanyResearch);
 byId("upload-cv").addEventListener("click", uploadCandidateCV);
 byId("cv-file").addEventListener("change", () => {

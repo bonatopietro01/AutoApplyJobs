@@ -297,7 +297,8 @@ class GenerationCoordinator:
     def status(self) -> dict[str, Any]:
         missing = self.readiness()
         return {"ready": not missing, "missing": missing,
-                "summary": self.tasks.summary(), "key_source": self.keys.source(),
+                "summary": self.tasks.summary(), "queue": self.tasks.queue_overview(),
+                "key_source": self.keys.source(),
                 "last_linkedin_sync": self.store.get_last_sync_at()}
 
     def request_one(self, job_id: str) -> dict[str, Any]:

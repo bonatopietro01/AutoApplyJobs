@@ -17,6 +17,10 @@
       </a>
       <div class="topbar-right">
         <span class="local-pill"><span class="status-dot"></span> Server locale</span>
+        <button class="generation-pill hidden" id="generation-pill" type="button" title="Mostra la coda delle cover letter">
+          <span class="loading-spinner" aria-hidden="true"></span>
+          <span id="generation-pill-text">Cover letter in creazione</span>
+        </button>
         <button class="button button-outline" id="settings-button" type="button">
           <span aria-hidden="true">⚙</span> Impostazioni
         </button>
@@ -244,8 +248,8 @@
             <div class="bulk-regeneration-controls">
               <label class="field-label" for="bulk-regeneration-mode">Cover letter da elaborare
                 <select class="text-input" id="bulk-regeneration-mode">
+                  <option value="only_new" selected>Crea solo le nuove</option>
                   <option value="existing">Rigenera quelle già presenti</option>
-                  <option value="only_new">Crea solo le nuove</option>
                 </select>
               </label>
               <label class="field-label" for="bulk-regeneration-scope">Annunci da includere
@@ -265,12 +269,25 @@
               <button class="button button-outline hidden" id="cancel-bulk-regeneration" type="button">Annulla quelle non ancora avviate</button>
             </div>
             <p class="inline-feedback" id="bulk-regeneration-feedback" role="status"></p>
+            <div class="generation-queue hidden" id="generation-queue-panel" aria-live="polite">
+              <div class="generation-queue-head">
+                <span class="loading-spinner" aria-hidden="true"></span>
+                <strong id="generation-queue-summary">Creazione cover letter in corso…</strong>
+                <button class="button button-outline button-danger" id="stop-generation" type="button">Ferma creazione</button>
+              </div>
+              <p class="generation-queue-counts" id="generation-queue-counts"></p>
+              <ul class="generation-queue-list" id="generation-queue-list"></ul>
+            </div>
           </div>
           <div class="bulk-regeneration-panel saved-recovery-panel">
             <h4>Ricerca e aggiornamento dei salvati</h4>
             <p>Confronta l’intero elenco Salvati attualmente visibile su LinkedIn (massimo 100 annunci per passaggio). Importa le nuove posizioni senza avviare l’AI e nasconde quelle non più salvate. Le cover letter e le analisi già presenti restano conservate e visibili. LinkedIn non espone lo storico delle posizioni rimosse prima dell’importazione.</p>
             <div class="bulk-regeneration-controls">
               <button class="button button-outline" id="recover-saved-jobs" type="button">Cerca e aggiorna</button>
+            </div>
+            <div class="sync-loading hidden" id="saved-recovery-loading" role="status">
+              <span class="loading-spinner" aria-hidden="true"></span>
+              <span id="saved-recovery-loading-text">Ricerca dei salvati in corso…</span>
             </div>
             <section class="saved-sync-report hidden" id="saved-sync-report" aria-live="polite" aria-label="Ultimo report di aggiornamento">
               <h5 id="saved-sync-report-title"></h5>

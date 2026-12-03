@@ -616,6 +616,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/ai/status",
             "/api/ai/bulk/preview",
             "/api/ai/bulk/confirm",
+            "/api/ai/stop",
             "/api/ai/key",
             "/api/ai/key/verify",
             "/api/ai/agents/migration",
@@ -1223,6 +1224,16 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._error(str(error), getattr(error, "status", 400))
             except (UnicodeDecodeError, json.JSONDecodeError):
                 self._error("JSON non valido.")
+            return
+
+        if request.path == "/api/ai/stop":
+            stopped = self.server.generation_tasks.stop_all()
+            self.server.generation.wake()
+            log_event(logging.INFO, "generation", "generation.stopped_by_user",
+                      "The user stopped cover-letter generation and emptied the queue.",
+                      context={"count": stopped["running"] + stopped["queued"]})
+            self._send_json(200, {"stopped": stopped,
+                                  "queue": self.server.generation_tasks.queue_overview()})
             return
 
         bulk_cancel_match = re.fullmatch(r"/api/ai/bulk/([a-f0-9]{32})/cancel", request.path)

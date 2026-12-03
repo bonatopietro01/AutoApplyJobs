@@ -19,6 +19,7 @@ DAILY_LIMIT_WAIT_STAGE = "Limite AI · ripresa automatica al rinnovo o dopo modi
 AUTO_AGE_LIMIT_ERROR = "auto_age_limit"
 AUTO_AGE_UNKNOWN_ERROR = "age_unverified"
 UNSAVED_ON_LINKEDIN_ERROR = "linkedin_unsaved"
+STOPPED_BY_USER_ERROR = "stopped_by_user"
 
 
 def _now() -> str:
@@ -673,6 +674,86 @@ class GenerationStore:
         finally:
             connection.close()
         return self.bulk_regeneration_status(batch_id)
+
+    def queue_overview(self, limit: int = 20) -> dict[str, Any]:
+        """Describe running and queued letters, split between new letters and regenerations."""
+        connection = self.store._connection()
+        try:
+            rows = connection.execute(
+                """SELECT t.linkedin_job_id,t.state,t.stage,t.manual_request,t.requested_at,
+                          j.title,j.company,
+                          (TRIM(COALESCE(m.cover_letter_text,''))!='' OR EXISTS(
+                              SELECT 1 FROM cover_letters AS f
+                              WHERE f.linkedin_job_id=t.linkedin_job_id)) AS has_letter
+                   FROM generation_tasks AS t
+                   JOIN jobs AS j ON j.linkedin_job_id=t.linkedin_job_id
+                   LEFT JOIN job_materials AS m ON m.linkedin_job_id=t.linkedin_job_id
+                   WHERE t.state IN ('RUNNING','PENDING')
+                   ORDER BY t.state='RUNNING' DESC, t.manual_request DESC, t.requested_at,
+                            t.linkedin_job_id"""
+            ).fetchall()
+            counts = {"running": 0, "queued": 0, "new": 0, "regenerate": 0}
+            items: list[dict[str, Any]] = []
+            for row in rows:
+                kind = "regenerate" if row["has_letter"] else "new"
+                counts["running" if row["state"] == "RUNNING" else "queued"] += 1
+                counts[kind] += 1
+                if len(items) < limit:
+                    items.append({"linkedin_job_id": str(row["linkedin_job_id"]),
+                                  "title": row["title"], "company": row["company"],
+                                  "state": row["state"], "stage": row["stage"], "kind": kind})
+            return {"counts": counts, "total": len(rows), "items": items,
+                    "active": bool(rows)}
+        finally:
+            connection.close()
+
+    def stop_all(self) -> dict[str, int]:
+        """Stop running work and empty the queue; existing letters stay untouched."""
+        connection = self.store._connection()
+        try:
+            connection.execute("BEGIN IMMEDIATE")
+            items = connection.execute(
+                """SELECT i.*,t.state,t.requested_at FROM bulk_regeneration_items AS i
+                   JOIN generation_tasks AS t ON t.linkedin_job_id=i.linkedin_job_id
+                   WHERE i.status='QUEUED' AND t.state IN ('PENDING','RUNNING')"""
+            ).fetchall()
+            restored = 0
+            for item in items:
+                if item["state"] == "PENDING" and item["requested_at"] == item["queued_requested_at"]:
+                    restored += connection.execute(
+                        """UPDATE generation_tasks SET state=?,stage=?,manual_request=?,completed_hash=?,
+                           completed_at=?,gaps=?,error_code=?,error_request_id=?,requested_at=?
+                           WHERE linkedin_job_id=? AND state='PENDING' AND requested_at=?""",
+                        (item["previous_state"], item["previous_stage"], item["previous_manual_request"],
+                         item["previous_completed_hash"], item["previous_completed_at"],
+                         item["previous_gaps"], item["previous_error_code"],
+                         item["previous_error_request_id"], item["previous_requested_at"],
+                         item["linkedin_job_id"], item["queued_requested_at"]),
+                    ).rowcount
+                connection.execute(
+                    "UPDATE bulk_regeneration_items SET status='CANCELLED' WHERE batch_id=? AND linkedin_job_id=?",
+                    (item["batch_id"], item["linkedin_job_id"]),
+                )
+            connection.execute(
+                """UPDATE bulk_regeneration_batches SET cancel_requested=1
+                   WHERE batch_id IN (SELECT DISTINCT batch_id FROM bulk_regeneration_items
+                                      WHERE status='CANCELLED')"""
+            )
+            running = connection.execute(
+                """UPDATE generation_tasks SET state='STALE',stage='',manual_request=0,error_code=?,
+                   error_request_id=NULL WHERE state='RUNNING'""", (STOPPED_BY_USER_ERROR,),
+            ).rowcount
+            queued = connection.execute(
+                """UPDATE generation_tasks SET state='STALE',stage='',manual_request=0,error_code=?,
+                   error_request_id=NULL WHERE state='PENDING'""", (STOPPED_BY_USER_ERROR,),
+            ).rowcount
+            connection.commit()
+            return {"running": int(running), "queued": int(queued) + int(restored)}
+        except Exception:
+            connection.rollback()
+            raise
+        finally:
+            connection.close()
 
     def mark_pending_for_daily_limit(self) -> None:
         connection = self.store._connection()
