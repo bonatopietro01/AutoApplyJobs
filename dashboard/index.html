@@ -15,6 +15,7 @@
         <span class="brand-mark" aria-hidden="true">JL</span>
         <span><strong>Job Letter</strong><small>STUDIO</small></span>
       </a>
+      <h1 class="topbar-workspace" id="workspace-title"><span class="workspace-title-label">Il tuo spazio candidature:</span> <strong id="workspace-name">LinkedIn</strong></h1>
       <div class="topbar-right">
         <span class="local-pill"><span class="status-dot"></span> Server locale</span>
         <button class="generation-pill hidden" id="generation-pill" type="button" title="Mostra la coda delle cover letter">
@@ -33,26 +34,20 @@
     <main class="workspace">
       <aside class="job-sidebar" aria-label="Annunci salvati">
         <div class="sidebar-heading">
-          <div>
-            <p class="eyebrow">IL TUO SPAZIO CANDIDATURE</p>
-            <div class="sidebar-title-row">
-              <h1>Annunci salvati</h1>
-              <button class="button button-outline add-manual-job-button" id="add-manual-job" type="button">Aggiungi</button>
-            </div>
-          </div>
-          <div class="sidebar-heading-metrics">
-            <span class="count-badge" id="job-count">—</span>
-            <details class="overview-disclosure">
-              <summary>Uso AI</summary>
-              <p class="automation-overview" id="automation-overview" role="status">Controllo lo stato delle cover letter…</p>
-            </details>
+          <nav class="workspace-switch" aria-label="Seleziona spazio candidature">
+            <button class="workspace-choice selected" type="button" data-workspace="linkedin" aria-pressed="true">LinkedIn</button>
+            <button class="workspace-choice" type="button" data-workspace="aiconnector" aria-pressed="false">AIconnector</button>
+          </nav>
+          <div class="sidebar-title-row">
+            <h2 id="workspace-list-title">Annunci salvati</h2>
+            <button class="button button-outline add-manual-job-button" id="add-manual-job" type="button">Aggiungi</button>
           </div>
         </div>
-        <label class="search-field">
-          <span aria-hidden="true">⌕</span>
-          <input id="search-input" type="search" placeholder="Cerca ruolo o azienda…" autocomplete="off">
-        </label>
         <div class="sidebar-controls">
+          <label class="search-field">
+            <span aria-hidden="true">⌕</span>
+            <input id="search-input" type="search" placeholder="Cerca ruolo o azienda…" autocomplete="off">
+          </label>
           <div class="sidebar-control-selects">
             <label class="sr-only" for="status-filter">Filtra annunci per stato</label>
             <select id="status-filter">
@@ -67,14 +62,21 @@
               <option value="oldest">Meno recenti</option>
             </select>
           </div>
-          <span class="result-count" id="result-count"></span>
+          <div class="sidebar-heading-metrics">
+            <span class="count-badge" id="job-count">—</span>
+            <details class="overview-disclosure">
+              <summary>Uso AI</summary>
+              <p class="automation-overview" id="automation-overview" role="status">Controllo lo stato delle cover letter…</p>
+            </details>
+          </div>
+          <span class="result-count sr-only" id="result-count"></span>
         </div>
         <div class="job-list" id="job-list" role="list" aria-label="Annunci salvati">
           <div class="loading-state">Carico gli annunci salvati…</div>
         </div>
         <div class="sidebar-footer">
           <span class="shield-icon" aria-hidden="true">◈</span>
-          <span>LinkedIn viene solo letto.<br>L’app non invia le tue lettere.</span>
+          <span id="workspace-footer-note">LinkedIn viene solo letto.<br>L’app non invia le tue lettere.</span>
         </div>
       </aside>
 
@@ -89,31 +91,45 @@
         <article class="job-detail hidden" id="job-detail">
           <div class="detail-header">
             <div class="detail-title-block">
-              <p class="eyebrow" id="detail-company"></p>
+              <p class="eyebrow detail-company-line"><span id="detail-company"></span><span class="detail-location" id="detail-location"></span></p>
               <h2 id="detail-title"></h2>
-              <p class="detail-location" id="detail-location"></p>
             </div>
             <div class="detail-actions" id="detail-actions">
               <span class="status-badge" id="detail-status"></span>
               <div class="regenerate-action">
-                <button class="button button-primary" id="regenerate-job" type="button">Rigenera analisi e lettera</button>
+                <button class="button button-primary" id="regenerate-job" type="button" title="Rigenera analisi e lettera">Rigenera</button>
               </div>
-              <a class="button button-outline" id="linkedin-link" href="#" target="_blank" rel="noopener noreferrer">
-                Apri annuncio <span aria-hidden="true">↗</span>
+              <a class="button button-outline" id="linkedin-link" href="#" target="_blank" rel="noopener noreferrer" title="Apri annuncio">
+                Annuncio <span aria-hidden="true">↗</span>
               </a>
-              <button class="button button-outline application-sent-button" id="mark-application-sent" type="button">Segna come inviata</button>
+              <a class="button button-outline hidden" id="application-link" href="#" target="_blank" rel="noopener noreferrer" title="Apri candidatura">
+                Candidatura <span aria-hidden="true">↗</span>
+              </a>
+              <button class="button button-outline application-sent-button" id="mark-application-sent" type="button" title="Segna come inviata">Segna inviata</button>
+              <div class="requirements-action">
+                <button class="requirements-alert hidden" id="requirements-alert" type="button" aria-haspopup="dialog" aria-expanded="false" aria-controls="requirements-popover" title="Da inviare oltre a CV e cover letter">!</button>
+                <div class="requirements-popover hidden" id="requirements-popover" role="dialog" aria-labelledby="requirements-title">
+                  <p class="eyebrow">OLTRE A CV E COVER LETTER</p>
+                  <strong id="requirements-title">Cosa devi inviare</strong>
+                  <ul class="requirements-list" id="requirements-list"></ul>
+                  <label class="field-label" for="requirements-editor">Modifica (un documento per riga)</label>
+                  <textarea id="requirements-editor" rows="4" placeholder="Es. Certificato di laurea"></textarea>
+                  <div class="requirements-popover-actions">
+                    <button class="button button-quiet" id="requirements-close" type="button">Chiudi</button>
+                    <button class="button button-primary" id="requirements-save" type="button">Salva</button>
+                  </div>
+                </div>
+              </div>
             </div>
           </div>
-          <div class="application-tracker" id="application-tracker">
-            <span id="application-status-label">Stato candidatura: non inviata</span>
-          </div>
-          <details class="content-card original-description">
-            <summary><span><span class="eyebrow">FONTE</span><strong>Descrizione completa dell’annuncio</strong></span><span class="disclosure-label">Mostra</span></summary>
+          <div class="detail-disclosures" id="detail-disclosures">
+          <details class="content-card original-description" id="original-description" name="detail-panels">
+            <summary><span class="card-heading"><span class="card-icon source-icon" aria-hidden="true">⧉</span><span><span class="eyebrow">FONTE</span><strong>Descrizione completa dell’annuncio</strong></span></span><span class="disclosure-label">Mostra</span></summary>
             <pre id="job-description"></pre>
           </details>
-          <p class="generation-detail-status" id="generation-detail-status" role="status"></p>
-          <details class="content-card cover-letter-information" id="cover-letter-information">
-            <summary class="cover-letter-information-summary"><span class="card-heading"><span class="card-icon letter-icon" aria-hidden="true">✎</span><span><span class="eyebrow">SINTESI E PERSONALIZZAZIONE</span><strong id="cover-letter-information-title">Informazioni cover letter</strong></span></span><span class="disclosure-label">Mostra</span></summary>
+          <details class="content-card cover-letter-information" id="cover-letter-information" name="detail-panels">
+            <summary class="cover-letter-information-summary"><span class="card-heading"><span class="card-icon summary-icon" aria-hidden="true">✦</span><span><span class="eyebrow">SINTESI E PERSONALIZZAZIONE</span><strong id="cover-letter-information-title">Informazioni cover letter</strong></span></span><span class="disclosure-label">Mostra</span></summary>
+            <div class="disclosure-panel">
             <details class="content-card laya-card">
               <summary class="section-disclosure-summary">
                 <span class="eyebrow">VALUTAZIONE LOCALE</span><strong>Decisioni Laya</strong>
@@ -149,7 +165,10 @@
                 <p class="generation-gaps hidden" id="generation-gaps"></p>
               </div>
             </details>
+            </div>
           </details>
+          </div>
+          <p class="generation-detail-status hidden" id="generation-detail-status" role="status"></p>
 
           <section class="content-card letter-card">
             <div class="letter-heading">
@@ -178,6 +197,21 @@
               <label class="field-label" for="letter-feedback-comment">Commento breve
                 <input class="text-input" id="letter-feedback-comment" maxlength="240" placeholder="es. generica, troppo lunga, ottima">
               </label>
+              <label class="field-label" for="application-tracking">Stato candidatura
+                <select class="text-input" id="application-tracking">
+                  <option value="">Non inviata</option><option value="APPLIED">Inviata</option>
+                  <option value="INTERVIEW">Colloquio</option><option value="REJECTED">Rifiutata</option>
+                  <option value="OFFER">Offerta</option><option value="EXPIRED">Annuncio scaduto</option>
+                </select>
+              </label>
+              <div class="feedback-presets" aria-label="Commenti rapidi">
+                <button class="chip" type="button" data-feedback-preset="Troppo generica">Troppo generica</button>
+                <button class="chip" type="button" data-feedback-preset="Troppo lunga">Troppo lunga</button>
+                <button class="chip" type="button" data-feedback-preset="Tono troppo entusiasta">Tono troppo entusiasta</button>
+                <button class="chip" type="button" data-feedback-preset="Esperienze poco spiegate">Esperienze poco spiegate</button>
+                <button class="chip" type="button" data-feedback-preset="Poco legata all'azienda">Poco legata all'azienda</button>
+                <button class="chip" type="button" data-feedback-preset="Ottima">Ottima</button>
+              </div>
               <div class="feedback-actions">
                 <button class="button button-outline" id="submit-letter-feedback" type="button">Salva commento</button>
                 <button class="button button-primary" id="add-letter-to-knowledge" type="button">Aggiungi a knowledge</button>
@@ -469,7 +503,7 @@
             <div><p class="eyebrow">RIFERIMENTI DI STILE</p><h3>Cover Letter knowledge</h3></div>
             <span class="settings-symbol" aria-hidden="true">▤</span>
           </div>
-          <p>Archivio locale fino a dieci lettere già create. Gli agenti ne selezionano al massimo tre pertinenti come riferimenti di stile; quando l’AI è attiva, il testo estratto può essere inviato al provider.</p>
+          <p>Archivio locale fino a 30 lettere già create (le lettere votate 8 o più vengono aggiunte automaticamente). Gli agenti ne selezionano fino a cinque pertinenti come riferimenti di stile; quando l’AI è attiva, il testo estratto può essere inviato al provider.</p>
           <div class="knowledge-upload-row">
             <label class="file-picker button button-outline" for="knowledge-file">Scegli cover letter</label>
             <input class="sr-only" id="knowledge-file" type="file" accept=".pdf,.docx,.txt,.md,application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,text/plain,text/markdown">
@@ -487,6 +521,12 @@
           <div class="settings-section-heading">
             <div><p class="eyebrow">DEBUGGING LOCALE</p><h3 id="diagnostics-title">Diagnostica e log</h3></div>
             <span class="settings-symbol diagnostics-symbol" aria-hidden="true">⌁</span>
+          </div>
+          <div class="generation-diagnostics-block">
+            <button class="button button-outline" id="load-generation-diagnostics" type="button">Diagnostica generazioni (14 giorni)</button>
+            <div id="generation-diagnostics" class="generation-diagnostics" role="status"></div>
+            <button class="button button-outline" id="reset-company-profiles" type="button">Riprova profili aziendali incompleti</button>
+            <p class="inline-feedback" id="company-profiles-result" role="status"></p>
           </div>
           <p>I log restano su questo PC in <code>data/logs/</code>. Qui vedi solo gli eventi generati dalla connessione corrente; i log delle sessioni precedenti restano archiviati ma non compaiono in questa vista. Nessun dato viene inviato a servizi esterni.</p>
           <div class="diagnostics-toolbar">

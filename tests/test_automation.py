@@ -133,7 +133,8 @@ class AutomationTests(unittest.TestCase):
         self.temp_dir = tempfile.TemporaryDirectory()
         self.root = Path(self.temp_dir.name)
         self.store = JobStore(self.root / "data" / "jobs.sqlite3")
-        self.store.sync_jobs([make_job("123456789"), make_job("987654321")])
+        # Distinct titles: identical company+title would be skipped as a possible duplicate.
+        self.store.sync_jobs([make_job("123456789"), make_job("987654321", title="Process Engineer")])
         self.tasks = GenerationStore(self.store)
         self.backend = FakeCredentialBackend()
         self.keys = APIKeyStore(self.store.database_path, backend=self.backend)
@@ -547,6 +548,74 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(self.tasks.apply_auto_age_limit(90), {"skipped": 0, "released": 1, "unverified": 0})
         self.assertEqual(self.tasks.get("123456789")["state"], "PENDING")
 
+    def test_cheap_automatic_drafts_skip_api_review_and_run_in_parallel(self) -> None:
+        settings = self.config.load()
+        settings.update({"auto_skip_reviewer": True, "parallel_jobs": 2})
+        self.config.save(settings)
+        self.coordinator.start()
+        self.wait_for("123456789", "READY")
+        self.wait_for("987654321", "READY")
+        self.assertNotIn("reviewer", [agent_id for _, agent_id in self.provider.calls])
+        self.assertIn("cv-match-writer", [agent_id for _, agent_id in self.provider.calls])
+        self.assertIn("Bozza automatica senza revisione AI", self.tasks.get("123456789")["gaps"])
+        report = self.coordinator.diagnostics.latest("123456789")[0]["report"]
+        self.assertTrue(report["reviewer_skipped"])
+        self.provider.calls.clear()
+        self.coordinator.request_one("123456789")
+        self.wait_for("123456789", "READY")
+        self.assertIn("reviewer", [agent_id for job_id, agent_id in self.provider.calls if job_id == "123456789"])
+
+    def test_automatic_generation_skips_near_duplicate_posting(self) -> None:
+        self.store.sync_jobs([make_job("123456789"), make_job("987654321"),
+                              make_job("555555555", title="Data Analyst (m/f/d)")])
+        self.store.save_job_materials("123456789", cover_letter_text="Dear team, an existing letter.")
+        connection = self.store._connection()
+        try:
+            connection.execute("UPDATE generation_tasks SET state='READY' WHERE linkedin_job_id='123456789'")
+            connection.commit()
+        finally:
+            connection.close()
+        self.coordinator.start()
+        self.wait_for("555555555", "ERROR")
+        self.assertEqual(self.tasks.get("555555555")["error_code"], "possible_duplicate")
+        self.assertFalse(any(job_id == "555555555" for job_id, _ in self.provider.calls))
+
+    def test_quality_pass_rewrites_formulaic_wording_and_records_diagnostics(self) -> None:
+        connection = self.store._connection()
+        try:
+            connection.execute("UPDATE jobs SET status='IGNORED' WHERE linkedin_job_id=?", ("987654321",))
+            connection.commit()
+        finally:
+            connection.close()
+        original_run = self.provider.run_agent
+        revisions = []
+
+        def formulaic_run(**kwargs):
+            output = original_run(**kwargs)
+            output["cover_letter_text"] = "[Date]\n\nDear team, I am writing to express that I am eager to help."
+            return output
+
+        def revise_from_feedback(**kwargs):
+            revisions.append(kwargs["comment"])
+            self.provider.last_usage = {"input_tokens": 10, "output_tokens": 5}
+            return {"revised_letter": "[Date]\n\nDear team, I built a data tool that fits this role.",
+                    "reply": "", "learning_generalizable": False, "learning_agent_id": "", "learning_rule": ""}
+
+        self.provider.run_agent = formulaic_run
+        self.provider.revise_from_feedback = revise_from_feedback
+        self.coordinator.start()
+        self.wait_for("123456789", "READY")
+        letter = self.store.get_job_bundle("123456789")["materials"]["cover_letter_text"]
+        self.assertIn("I built a data tool", letter)
+        self.assertNotIn("[Date]", letter)
+        self.assertEqual(len(revisions), 1)
+        self.assertIn('"eager"', revisions[0])
+        report = self.coordinator.diagnostics.latest("123456789")[0]
+        self.assertEqual(report["outcome"], "READY")
+        self.assertTrue(report["report"]["quality_rewrite"]["applied"])
+        self.assertEqual(report["report"]["quality_after"]["style_issues"], [])
+        self.assertIn("agent:cv-match-writer", report["report"]["stage_ms"])
+
     def test_recent_failed_company_research_is_reused_without_repeating_api_call(self) -> None:
         connection = self.store._connection()
         try:
@@ -556,7 +625,8 @@ class AutomationTests(unittest.TestCase):
             connection.close()
         self.provider.fail_research_code = "network"
         self.coordinator.start()
-        self.wait_for("123456789", "REVIEW")
+        # Missing company research is now informational ([Info] in gaps), not a review blocker.
+        self.wait_for("123456789", "READY")
         self.assertEqual(self.provider.research_calls, 1)
         self.assertEqual(self.coordinator.application_data.get_research("123456789")["error_code"], "network")
         bundle = self.store.get_job_bundle("123456789")
@@ -564,7 +634,7 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(bundle["cover_letters"], [])
 
         self.coordinator.request_one("123456789")
-        self.wait_for("123456789", "REVIEW")
+        self.wait_for("123456789", "READY")
         self.assertEqual(self.provider.research_calls, 1)
         self.assertEqual(len(self.provider.calls), 7)
         self.assertEqual(
@@ -719,7 +789,8 @@ class AutomationTests(unittest.TestCase):
         self.assertEqual(len(first["cover_letters"]), 0)
         self.assertEqual(len(other["cover_letters"]), 0)
 
-        self.store.sync_jobs([make_job("123456789"), make_job("987654321")])
+        # Distinct titles: identical company+title would be skipped as a possible duplicate.
+        self.store.sync_jobs([make_job("123456789"), make_job("987654321", title="Process Engineer")])
         self.assertEqual(self.tasks.reconcile(), 0)
         self.coordinator.wake()
         time.sleep(0.1)
@@ -1010,10 +1081,16 @@ class AutomationTests(unittest.TestCase):
                     "personalization_notes": "Evidence match", "cover_letter_text": "English draft",
                     "gaps": "", "needs_review": False}
         reviewed = merge_stage_output(previous, {
-            "revised_letter": "", "review_notes": "Check the role title against the posting.",
+            "edits": [], "revised_letter": "", "review_notes": "Check the role title against the posting.",
             "needs_review": True,
         }, "reviewer")
         self.assertEqual(reviewed["cover_letter_text"], "English draft")
+        edited = merge_stage_output(previous, {
+            "edits": [{"find": "English", "replace": "Final"}, {"find": "missing", "replace": "x"}],
+            "revised_letter": "", "review_notes": "", "needs_review": False,
+        }, "reviewer")
+        self.assertEqual(edited["cover_letter_text"], "Final draft")
+        self.assertIn("1 correzioni del revisore non applicabili", edited["gaps"])
         self.assertIn("Check the role title", reviewed["gaps"])
         self.assertTrue(reviewed["needs_review"])
         coordinated = merge_stage_output(reviewed, {

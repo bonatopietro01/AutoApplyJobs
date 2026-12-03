@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any
 
 
-MODELS = ("gpt-5.6-luna", "gpt-4.1-nano", "gpt-4o-mini", "gpt-4.1-mini", "gpt-5-mini")
+MODELS = ("gpt-5.6", "gpt-5.6-luna", "gpt-4.1-nano", "gpt-4o-mini", "gpt-4.1-mini", "gpt-5-mini")
 ENV_API_KEY = "LINKEDIN_CONNECTOR_OPENAI_API_KEY"
 SETTINGS_FIELDS = {
     "provider", "model", "enabled", "consent", "max_per_cycle",
@@ -21,6 +21,15 @@ SETTINGS_FIELDS = {
     "max_daily_research_calls", "max_daily_revision_calls",
     "max_auto_job_age_days",
 }
+# Optional fields: older dashboards/settings files may omit them.
+# auto_draft_model: model for automatic (non-manual) drafts when an agent has no model;
+# manual regenerations keep the main model. "" disables the distinction.
+OPTIONAL_DEFAULTS = {"auto_draft_model": "gpt-4o-mini", "max_daily_cost_usd": 3.0}
+# Opt-in keys without a default (absent = previous behaviour):
+#   auto_skip_reviewer: automatic drafts run Writer + local checks only; the full review runs on
+#                       a manual "Prepara per l'invio" / regeneration.
+#   parallel_jobs:      how many queued letters are processed at the same time (1-3).
+OPTIONAL_FIELDS = set(OPTIONAL_DEFAULTS) | {"auto_skip_reviewer", "parallel_jobs"}
 
 
 class AIConfigurationError(ValueError):
@@ -30,7 +39,7 @@ class AIConfigurationError(ValueError):
 
 
 def default_settings() -> dict[str, Any]:
-    return {"provider": "openai", "model": "gpt-5.6-luna", "enabled": False,
+    return {"provider": "openai", "model": "gpt-5.6", "enabled": False,
             "consent": False, "max_per_cycle": 5, "web_research_enabled": True,
             "max_daily_calls": 200, "max_daily_agent_calls": 200,
             "max_daily_research_calls": 20,
@@ -39,8 +48,17 @@ def default_settings() -> dict[str, Any]:
 
 
 def validate_settings(value: object) -> dict[str, Any]:
-    if not isinstance(value, dict) or set(value) != SETTINGS_FIELDS:
+    if not isinstance(value, dict) or not SETTINGS_FIELDS <= set(value) <= SETTINGS_FIELDS | OPTIONAL_FIELDS:
         raise AIConfigurationError("Configurazione AI non valida.")
+    if "auto_draft_model" in value and value["auto_draft_model"] not in ("",) + MODELS:
+        raise AIConfigurationError("Modello per le bozze automatiche non supportato.")
+    if "max_daily_cost_usd" in value and (
+            type(value["max_daily_cost_usd"]) not in (int, float) or not 0 <= value["max_daily_cost_usd"] <= 1_000):
+        raise AIConfigurationError("Il tetto di spesa giornaliero deve essere tra 0 e 1.000 USD (0 = nessun tetto).")
+    if "auto_skip_reviewer" in value and type(value["auto_skip_reviewer"]) is not bool:
+        raise AIConfigurationError("auto_skip_reviewer deve essere true o false.")
+    if "parallel_jobs" in value and (type(value["parallel_jobs"]) is not int or not 1 <= value["parallel_jobs"] <= 3):
+        raise AIConfigurationError("parallel_jobs deve essere compreso tra 1 e 3.")
     if value["provider"] != "openai" or value["model"] not in MODELS:
         raise AIConfigurationError("Provider o modello non supportato.")
     if (type(value["enabled"]) is not bool or type(value["consent"]) is not bool or
@@ -79,6 +97,8 @@ class AISettingsStore:
                    if key not in {"schema_version", "max_daily_chat_calls"}}
             for field, default in default_settings().items():
                 raw.setdefault(field, default)
+            for field, default in OPTIONAL_DEFAULTS.items():
+                raw.setdefault(field, default)
             return validate_settings(raw)
         except (OSError, ValueError, UnicodeDecodeError) as error:
             raise AIConfigurationError("Non riesco a leggere le impostazioni AI locali.", 500) from error
@@ -104,6 +124,15 @@ class AISettingsStore:
             raise AIConfigurationError("La vecchia configurazione agenti richiede un recupero manuale.", 409) from error
 
     def save(self, value: object, *, resolve_legacy: bool = False) -> dict[str, Any]:
+        # The dashboard form only knows the standard fields: keep optional values
+        # (e.g. parallel_jobs) already saved in the file instead of silently dropping them.
+        if isinstance(value, dict) and self.path.exists():
+            try:
+                saved = json.loads(self.path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, UnicodeDecodeError):
+                saved = {}
+            if isinstance(saved, dict):
+                value = {**{key: saved[key] for key in OPTIONAL_FIELDS if key in saved}, **value}
         settings = validate_settings(value)
         if self.migration_pending_on_disk() and not resolve_legacy:
             raise AIConfigurationError("Scegli prima come migrare gli agenti in AGENTS.md.", 409)

@@ -1,0 +1,10 @@
+{
+  "mcpServers": {
+    "autoapplyjobs": {
+      "type": "stdio",
+      "command": "cmd",
+      "args": ["/c", ".venv\\Scripts\\python.exe", "-m", "mcp_server.server"],
+      "env": {}
+    }
+  }
+}

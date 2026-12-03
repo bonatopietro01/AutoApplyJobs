@@ -421,6 +421,11 @@ class GenerationStore:
         total_used = int(usage["calls_today"])
         if total_used >= total_limit:
             return {"name": "max_daily_calls", "used": total_used, "limit": total_limit}
+        cost_limit = float(settings.get("max_daily_cost_usd") or 0)
+        if cost_limit:
+            spent = self.spent_today_usd()
+            if spent >= cost_limit:
+                return {"name": "max_daily_cost_usd", "used": round(spent, 2), "limit": cost_limit}
         agent_limit = int(settings["max_daily_agent_calls"])
         agent_used = int(usage["today_by_operation"].get("agent", 0))
         if agent_limit == 0 or agent_used >= agent_limit:
@@ -954,13 +959,38 @@ class GenerationStore:
         if reservation is not None:
             self.finish_api_call(reservation, usage)
 
+    @staticmethod
+    def _spent_usd(connection: sqlite3.Connection, start: str, end: str) -> float:
+        from linkedin_connector.cost_estimator import WEB_SEARCH_USD_PER_CALL, _cached_aware_cost, _rate
+        total = 0.0
+        for table in ("ai_usage", "api_operation_usage"):
+            rows = connection.execute(
+                f"""SELECT model, SUM(input_tokens) AS i, SUM(cached_input_tokens) AS c,
+                           SUM(output_tokens) AS o, SUM(search_calls) AS s
+                    FROM {table} WHERE created_at>=? AND created_at<? GROUP BY model""", (start, end)).fetchall()
+            for row in rows:
+                total += _cached_aware_cost(row["i"] or 0, row["c"] or 0, row["o"] or 0, _rate(str(row["model"])))
+                total += (row["s"] or 0) * WEB_SEARCH_USD_PER_CALL
+        return round(total, 4)
+
+    def spent_today_usd(self) -> float:
+        """Approximate API spend today (UTC) from recorded token usage and public rates."""
+        connection = self.store._connection()
+        try:
+            return self._spent_usd(connection, *_utc_day_bounds())
+        finally:
+            connection.close()
+
     def reserve_api_call(self, job_id: str | None, model: str, operation: str, *,
                          daily_limit: int, category_limit: int | None = None,
-                         stage: str = "") -> int | None:
+                         stage: str = "", daily_cost_limit_usd: float | None = None) -> int | None:
         connection = self.store._connection()
         try:
             connection.execute("BEGIN IMMEDIATE")
             today_start, tomorrow_start = _utc_day_bounds()
+            if daily_cost_limit_usd and self._spent_usd(connection, today_start, tomorrow_start) >= daily_cost_limit_usd:
+                connection.rollback()
+                return None
             count = int(connection.execute(
                 """SELECT (SELECT COUNT(*) FROM api_operation_usage WHERE created_at>=? AND created_at<?) +
                           (SELECT COUNT(*) FROM ai_usage WHERE created_at>=? AND created_at<?) AS n""",
@@ -1087,7 +1117,7 @@ class GenerationStore:
                    completed_hash = ?, completed_at = ?, gaps = ?,
                    error_code = NULL, error_request_id = NULL
                    WHERE linkedin_job_id = ?""",
-                ("REVIEW" if result["needs_review"] or result["gaps"] else "READY",
+                ("REVIEW" if result["needs_review"] else "READY",
                  job_hash, now, result["gaps"], job_id),
             )
             connection.commit()

@@ -238,3 +238,41 @@ def page_excerpts(page: dict[str, Any], *, limit: int = 10, max_chars: int = 750
         if len(output) >= limit:
             break
     return output[:limit]
+
+
+# Job boards and recruiting platforms describe postings, not the company itself.
+JOB_BOARD_HOSTS = (
+    "linkedin.com", "indeed.com", "indeed.ch", "indeed.it", "glassdoor.com", "glassdoor.ch",
+    "monster.com", "stepstone.de", "stepstone.it", "jobs.ch", "jobup.ch", "infojobs.it",
+    "talent.com", "jooble.org", "ziprecruiter.com", "simplyhired.com", "careerjet.com",
+    "workday.com", "myworkdayjobs.com", "greenhouse.io", "lever.co", "smartrecruiters.com",
+    "phenompeople.com", "successfactors.com", "teamtailor.com", "join.com", "welcometothejungle.com",
+)
+
+
+def is_job_board_url(url: str) -> bool:
+    host = research_site_key(url)
+    return bool(host) and any(host == board or host.endswith("." + board) for board in JOB_BOARD_HOSTS)
+
+
+def match_source_urls(candidate_urls: object, source_urls: list[str]) -> list[str]:
+    """Map cited URLs to stored source URLs, ignoring tracking parameters and trailing slashes.
+
+    The search tool returns links such as `...?utm_source=openai` while the model cites
+    the clean link; an exact comparison silently discarded every fact.
+    """
+    if not isinstance(candidate_urls, list):
+        return []
+    by_canonical: dict[str, str] = {}
+    for url in source_urls:
+        canonical = canonical_research_url(url)
+        if canonical:
+            by_canonical.setdefault(canonical, url)
+    matched: list[str] = []
+    for url in candidate_urls[:10]:
+        if not isinstance(url, str):
+            continue
+        source = url if url in source_urls else by_canonical.get(canonical_research_url(url))
+        if source and source not in matched:
+            matched.append(source)
+    return matched

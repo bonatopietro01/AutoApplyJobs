@@ -23,6 +23,13 @@ from tests.test_automation import FakeCredentialBackend, FakeProvider
 from tests.test_database import make_job
 
 
+def sample_letter(marker: str) -> str:
+    """A realistic letter: example uploads are validated as cover letters."""
+    body = ("In my current role I built Python tools that automate data checks for my team, "
+            "and I worked with business stakeholders to decide what to improve first. ") * 6
+    return f"Dear Hiring Team,\n\n{marker}. I am applying for the role.\n\n{body}\n\nBest regards,\nPietro"
+
+
 TEST_AGENTS_MARKDOWN = ("# Test agents\n\nOne unified workflow.\n\n"
                         "## Internal roles and workflow\n\n### 1. Writer\n"
                         "<!-- agent:id=writer phase=writing enabled=true -->\n\n"
@@ -100,12 +107,38 @@ class DashboardHTTPTests(unittest.TestCase):
         self.assertEqual(page.count(b'class="section-disclosure-summary"'), 3)
         detail_actions = page.split(b'id="detail-actions"', 1)[1].split(b"</div>\n          </div>", 1)[0]
         self.assertIn(b'id="mark-application-sent"', detail_actions)
-        self.assertNotIn(b'id="mark-application-sent"', page.split(b'id="application-tracker"', 1)[1].split(b"</div>", 1)[0])
+        # The "Stato candidatura" line was removed; the sent state lives on the button and list dot.
+        self.assertNotIn(b'id="application-tracker"', page)
+        self.assertIn(b'id="requirements-alert"', detail_actions)
+        # Fonte and Sintesi sit side by side in one container and open one at a time.
+        disclosures = page.split(b'id="detail-disclosures"', 1)[1]
+        self.assertLess(disclosures.index(b'id="original-description"'), disclosures.index(b'id="cover-letter-information"'))
+        self.assertEqual(page.count(b'name="detail-panels"'), 2)
+        # The location sits next to the company above the title.
+        header = page.split(b'class="detail-title-block"', 1)[1].split(b"</h2>", 1)[0]
+        self.assertLess(header.index(b'id="detail-location"'), header.index(b'id="detail-title"'))
         app_status, _, app_script = self.request("/app.js")
         self.assertEqual(app_status, 200)
+
         self.assertIn(b"bulkOperations.after(aiSettings)", app_script)
         self.assertIn(b"accordion.open = false", app_script)
         self.assertIn(b"function jobDocumentBaseName(job)", app_script)
+
+    def test_job_spaces_filter_prepared_origin_without_hiding_existing_linkedin_jobs(self) -> None:
+        self.store.create_chatgpt_job(
+            title="Data Analyst", company="Example Corp", location="Milan, Italy",
+            description="Build useful reports for the analytics team.",
+            application_url="https://www.linkedin.com/jobs/view/123456789/?utm_source=chatgpt",
+            cover_letter_text="Dear hiring team, I am applying with relevant experience.",
+        )
+
+        _, _, openai_body = self.request("/api/jobs?workspace=openai")
+        _, _, linkedin_body = self.request("/api/jobs?workspace=linkedin")
+        openai_jobs = json.loads(openai_body)["jobs"]
+        linkedin_jobs = json.loads(linkedin_body)["jobs"]
+
+        self.assertEqual([job["origin"] for job in openai_jobs], ["chatgpt"])
+        self.assertEqual([job["origin"] for job in linkedin_jobs], ["linkedin"])
 
     def test_manual_application_status_route_marks_only_application_state(self) -> None:
         job, _ = self.store.create_chatgpt_job(
@@ -157,7 +190,7 @@ class DashboardHTTPTests(unittest.TestCase):
         )
         self.assertIn(b'request("/api/jobs/manual"', script)
         self.assertIn(b'job.source === "manual"', script)
-        self.assertIn(b'job.application_url || job.linkedin_url', script)
+        self.assertIn(b'const announcementUrl = [job.linkedin_url, job.normalized_url, job.application_url].find(isWebUrl)', script)
         self.assertIn(b'/application-status', script)
 
     def test_manual_job_endpoint_saves_and_lists_offline_without_starting_services(self) -> None:
@@ -338,7 +371,7 @@ class DashboardHTTPTests(unittest.TestCase):
         self.request("/api/jobs/123456789/documents", method="POST", body=json.dumps({"format":"pdf"}).encode(), headers=origin)
         _, _, edited_detail = self.request("/api/jobs/123456789")
         self.assertEqual(json.loads(edited_detail)["generation"]["state"], "MANUAL")
-        self.assertEqual(len(json.loads(edited_detail)["cover_letters"]), 0)
+        self.assertEqual([letter["file_format"] for letter in json.loads(edited_detail)["cover_letters"]], ["pdf"])
 
         _, _, logs_body = self.request("/api/diagnostics/logs?limit=100")
         self.assertNotIn(secret, logs_body.decode())
@@ -406,7 +439,7 @@ class DashboardHTTPTests(unittest.TestCase):
         origin = self.base_url
         for index in range(10):
             boundary = f"----KnowledgeBoundary{index}"
-            text = f"Sample letter {index}"
+            text = sample_letter(f"Sample letter {index}")
             multipart = (f"--{boundary}\r\n"
                 f'Content-Disposition: form-data; name="file"; filename="sample-{index}.txt"\r\n'
                 "Content-Type: text/plain\r\n\r\n" + text + f"\r\n--{boundary}--\r\n").encode()
@@ -416,7 +449,7 @@ class DashboardHTTPTests(unittest.TestCase):
         files = json.loads(listing)["files"]
         self.assertEqual(len(files), 10)
         _, _, preview = self.request(f"/api/knowledge/{files[0]['id']}")
-        self.assertEqual(json.loads(preview)["extracted_text"], "Sample letter 0")
+        self.assertEqual(json.loads(preview)["extracted_text"], sample_letter("Sample letter 0"))
 
         boundary = "----KnowledgeReplacement"
         multipart = (f"--{boundary}\r\n"
@@ -502,14 +535,14 @@ class DashboardHTTPTests(unittest.TestCase):
         self.assertEqual(self.server.generation_tasks.summary()["usage"]["calls"], usage_before)
 
     def test_current_cover_letter_can_be_saved_to_local_knowledge_once(self) -> None:
-        self.store.save_job_materials("123456789", cover_letter_text="A job-specific style example.")
+        letter = sample_letter("A job-specific style example")
+        self.store.save_job_materials("123456789", cover_letter_text=letter)
         headers = {"Origin": self.base_url}
         _, _, response = self.request("/api/jobs/123456789/knowledge", method="POST", headers=headers)
         result = json.loads(response)
-        self.assertEqual(result["max_files"], 10)
+        self.assertEqual(result["max_files"], 30)
         self.assertEqual(result["file"]["file_format"], "txt")
-        self.assertEqual(self.server.application_data.knowledge_text()[0]["text"],
-                         "A job-specific style example.")
+        self.assertEqual(self.server.application_data.knowledge_text()[0]["text"], letter)
         with self.assertRaises(HTTPError) as error:
             self.request("/api/jobs/123456789/knowledge", method="POST", headers=headers)
         self.assertEqual(error.exception.code, 409)
@@ -903,7 +936,7 @@ class DashboardHTTPTests(unittest.TestCase):
         settings["consent"] = settings["enabled"] = True
         settings["web_research_enabled"] = True
         self.server.ai_settings.save(settings)
-        self.server.sync_coordinator.reader = lambda existing_ids: [make_job("987654321")]
+        self.server.sync_coordinator.reader = lambda existing_ids: [make_job("987654321", title="Process Engineer")]
         self.request("/api/sync", method="POST", headers={"Origin": self.base_url})
         until = time.monotonic() + 4
         while time.monotonic() < until:

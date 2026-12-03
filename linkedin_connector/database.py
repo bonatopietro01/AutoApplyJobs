@@ -18,10 +18,47 @@ from urllib.parse import parse_qsl, urlencode
 from linkedin_connector.models import LinkedInJob
 from linkedin_connector.observability import log_event, log_exception
 
-DEFAULT_DATABASE_PATH = Path(__file__).resolve().parents[1] / "data" / "jobs.sqlite3"
+PROJECT_DIRECTORY = Path(__file__).resolve().parents[1]
+DATA_LOCATION_FILE = PROJECT_DIRECTORY / "data_location.txt"
+ENV_DATA_DIRECTORY = "LINKEDIN_CONNECTOR_DATA_DIR"
+
+
+def resolve_data_directory() -> Path:
+    """Data folder: env var, then data_location.txt (written by scripts/move_data.py), then ./data.
+
+    Keeping the live SQLite database outside OneDrive avoids sync conflicts on an open file;
+    scripts/move_data.py copies it safely and backups can still be written into OneDrive.
+    """
+    configured = os.environ.get(ENV_DATA_DIRECTORY, "").strip()
+    if not configured and DATA_LOCATION_FILE.exists():
+        try:
+            configured = DATA_LOCATION_FILE.read_text(encoding="utf-8").strip()
+        except OSError:
+            configured = ""
+    if configured:
+        return Path(os.path.expandvars(configured)).expanduser()
+    return PROJECT_DIRECTORY / "data"
+
+
+DEFAULT_DATABASE_PATH = resolve_data_directory() / "jobs.sqlite3"
+SQLITE_BUSY_TIMEOUT_MS = 15_000
 JOB_STATUSES = ("NEW", "PROCESSED", "IGNORED")
 JOB_ID_PATTERN = re.compile(r"/jobs/view/(\d+)", re.IGNORECASE)
 ACTIVE_JOB_FILTER = "(j.source = 'manual' OR j.linkedin_saved = 1)"
+MAX_PREPARED_TITLE_CHARS = 160
+MAX_PREPARED_COMPANY_CHARS = 160
+MAX_PREPARED_LOCATION_CHARS = 160
+MAX_PREPARED_DESCRIPTION_CHARS = 50_000
+MAX_PREPARED_LETTER_CHARS = 60_000
+MAX_PREPARED_URL_CHARS = 2_000
+MAX_SOURCE_REFERENCE_CHARS = 2_000
+MAX_SOURCE_REFERENCE_COUNT = 50
+MAX_SOURCE_REFERENCE_TOTAL_CHARS = 30_000
+# AIconnector preparation metadata. Values are stored in English; the dashboard localizes them.
+PREPARATION_CHANNELS = ("scheduled", "chat")
+PREPARATION_RUN_ID_PATTERN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,63}$")
+MAX_KNOWN_URLS = 2_000
+MAX_SUMMARY_DAYS = 60
 
 
 class JobStoreError(ValueError):
@@ -44,10 +81,15 @@ def normalize_application_url(url: str) -> str:
     """Canonicalize a public HTTPS application URL for stable deduplication."""
     if not isinstance(url, str) or not url.strip():
         raise JobStoreError("An application URL is required.")
-    parsed = urlsplit(url.strip())
+    clean_url = url.strip()
+    if len(clean_url) > MAX_PREPARED_URL_CHARS:
+        raise JobStoreError(f"URLs must be no longer than {MAX_PREPARED_URL_CHARS} characters.")
+    parsed = urlsplit(clean_url)
     host = (parsed.hostname or "").casefold()
     if parsed.scheme.casefold() != "https" or not host or parsed.username or parsed.password:
         raise JobStoreError("Application URLs must be valid public HTTPS URLs.")
+    if (host == "linkedin.com" or host.endswith(".linkedin.com")) and JOB_ID_PATTERN.search(parsed.path):
+        return normalize_linkedin_url(url)
     try:
         port = parsed.port
     except ValueError as error:
@@ -76,7 +118,38 @@ def _serialize_row(row: sqlite3.Row) -> dict[str, object]:
         result["has_materials"] = bool(result["has_materials"])
     if "linkedin_saved" in result:
         result["linkedin_saved"] = bool(result["linkedin_saved"])
+    if "application_requirements" in result:
+        try:
+            parsed = json.loads(result["application_requirements"] or "[]")
+        except (TypeError, ValueError):
+            parsed = []
+        result["application_requirements"] = [str(item) for item in parsed] if isinstance(parsed, list) else []
     return result
+
+
+MAX_APPLICATION_REQUIREMENTS = 15
+MAX_APPLICATION_REQUIREMENT_CHARS = 300
+
+
+def normalize_application_requirements(value: object) -> list[str]:
+    """Validate the list of documents to send besides the CV and cover letter."""
+    if value is None:
+        return []
+    if not isinstance(value, list):
+        raise JobStoreError("application_requirements must be a list of short texts.")
+    items: list[str] = []
+    for item in value:
+        if not isinstance(item, str):
+            raise JobStoreError("application_requirements must contain only text.")
+        text = " ".join(item.split())
+        if len(text) > MAX_APPLICATION_REQUIREMENT_CHARS:
+            raise JobStoreError(
+                f"Each application requirement must be at most {MAX_APPLICATION_REQUIREMENT_CHARS} characters.")
+        if text and text.casefold() not in {existing.casefold() for existing in items}:
+            items.append(text)
+    if len(items) > MAX_APPLICATION_REQUIREMENTS:
+        raise JobStoreError(f"At most {MAX_APPLICATION_REQUIREMENTS} application requirements are allowed.")
+    return items
 
 
 class JobStore:
@@ -85,6 +158,7 @@ class JobStore:
     def __init__(self, database_path: Path | str = DEFAULT_DATABASE_PATH) -> None:
         self.database_path = Path(database_path).expanduser().resolve()
         self.database_path.parent.mkdir(parents=True, exist_ok=True)
+        self._enable_wal()
         connection = self._connection()
         try:
             connection.executescript(
@@ -92,7 +166,7 @@ class JobStore:
                 CREATE TABLE IF NOT EXISTS jobs (
                     job_key TEXT PRIMARY KEY,
                     linkedin_job_id TEXT UNIQUE,
-                    normalized_url TEXT NOT NULL UNIQUE,
+                    normalized_url TEXT NOT NULL,
                     title TEXT NOT NULL,
                     company TEXT,
                     location TEXT,
@@ -117,7 +191,11 @@ class JobStore:
                     application_status TEXT NOT NULL DEFAULT 'NOT_APPLIED'
                         CHECK (application_status IN ('NOT_APPLIED', 'APPLIED', 'REJECTED')),
                     application_status_updated_at TEXT NOT NULL DEFAULT '',
-                    source_references TEXT NOT NULL DEFAULT '[]'
+                    source_references TEXT NOT NULL DEFAULT '[]',
+                    preparation_channel TEXT NOT NULL DEFAULT '',
+                    preparation_run_id TEXT NOT NULL DEFAULT '',
+                    application_requirements TEXT NOT NULL DEFAULT '[]',
+                    letter_downloaded_at TEXT NOT NULL DEFAULT ''
                 );
                 CREATE INDEX IF NOT EXISTS idx_jobs_status_first_saved
                     ON jobs(status, first_saved_at DESC);
@@ -184,6 +262,12 @@ class JobStore:
                 "application_status": "TEXT NOT NULL DEFAULT 'NOT_APPLIED' CHECK (application_status IN ('NOT_APPLIED', 'APPLIED', 'REJECTED'))",
                 "application_status_updated_at": "TEXT NOT NULL DEFAULT ''",
                 "source_references": "TEXT NOT NULL DEFAULT '[]'",
+                # AIconnector metadata: additive, empty for every pre-existing record.
+                "preparation_channel": "TEXT NOT NULL DEFAULT ''",
+                "preparation_run_id": "TEXT NOT NULL DEFAULT ''",
+                # Extra documents to send besides CV and letter, and the last letter download.
+                "application_requirements": "TEXT NOT NULL DEFAULT '[]'",
+                "letter_downloaded_at": "TEXT NOT NULL DEFAULT ''",
             }
             for name, definition in migrations.items():
                 if name not in job_columns:
@@ -198,14 +282,126 @@ class JobStore:
                 "ON jobs(source_fingerprint) WHERE source='manual' AND source_fingerprint IS NOT NULL"
             )
             connection.commit()
+            self._migrate_origin_scoped_url_uniqueness(connection)
         finally:
             connection.close()
 
+    @staticmethod
+    def _migrate_origin_scoped_url_uniqueness(connection: sqlite3.Connection) -> None:
+        """Allow one canonical URL per preparation origin, preserving related rows."""
+        unique_url_index = False
+        for index in connection.execute("PRAGMA index_list(jobs)").fetchall():
+            if not int(index["unique"]):
+                continue
+            columns = [str(column["name"]) for column in connection.execute(
+                f"PRAGMA index_info('{str(index['name']).replace(chr(39), chr(39) * 2)}')"
+            ).fetchall()]
+            if columns == ["normalized_url"]:
+                unique_url_index = True
+                break
+
+        if unique_url_index:
+            connection.commit()
+            connection.execute("PRAGMA foreign_keys = OFF")
+            try:
+                connection.execute("BEGIN IMMEDIATE")
+                connection.execute("""CREATE TABLE jobs_origin_migration (
+                    job_key TEXT PRIMARY KEY,
+                    linkedin_job_id TEXT UNIQUE,
+                    normalized_url TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    company TEXT,
+                    location TEXT,
+                    linkedin_url TEXT NOT NULL,
+                    description TEXT NOT NULL,
+                    description_complete INTEGER NOT NULL CHECK (description_complete IN (0, 1)),
+                    status TEXT NOT NULL DEFAULT 'NEW' CHECK (status IN ('NEW', 'PROCESSED', 'IGNORED')),
+                    first_saved_at TEXT NOT NULL,
+                    last_seen_at TEXT NOT NULL,
+                    last_changed_at TEXT NOT NULL DEFAULT '',
+                    suppress_auto_generation INTEGER NOT NULL DEFAULT 0 CHECK (suppress_auto_generation IN (0, 1)),
+                    linkedin_saved INTEGER NOT NULL DEFAULT 1 CHECK (linkedin_saved IN (0, 1)),
+                    source TEXT NOT NULL DEFAULT 'linkedin' CHECK (source IN ('linkedin', 'manual')),
+                    source_fingerprint TEXT,
+                    origin TEXT NOT NULL DEFAULT 'linkedin' CHECK (origin IN ('linkedin', 'manual', 'chatgpt')),
+                    application_url TEXT NOT NULL DEFAULT '',
+                    application_status TEXT NOT NULL DEFAULT 'NOT_APPLIED'
+                        CHECK (application_status IN ('NOT_APPLIED', 'APPLIED', 'REJECTED')),
+                    application_status_updated_at TEXT NOT NULL DEFAULT '',
+                    source_references TEXT NOT NULL DEFAULT '[]',
+                    preparation_channel TEXT NOT NULL DEFAULT '',
+                    preparation_run_id TEXT NOT NULL DEFAULT '',
+                    application_requirements TEXT NOT NULL DEFAULT '[]',
+                    letter_downloaded_at TEXT NOT NULL DEFAULT ''
+                )""")
+                columns = (
+                    "job_key,linkedin_job_id,normalized_url,title,company,location,linkedin_url,description,"
+                    "description_complete,status,first_saved_at,last_seen_at,last_changed_at,"
+                    "suppress_auto_generation,linkedin_saved,source,source_fingerprint,origin,application_url,"
+                    "application_status,application_status_updated_at,source_references,"
+                    "preparation_channel,preparation_run_id,application_requirements,letter_downloaded_at"
+                )
+                connection.execute(
+                    f"INSERT INTO jobs_origin_migration ({columns}) SELECT {columns} FROM jobs"
+                )
+                connection.execute("DROP TABLE jobs")
+                connection.execute("ALTER TABLE jobs_origin_migration RENAME TO jobs")
+                connection.execute(
+                    "CREATE INDEX idx_jobs_status_first_saved ON jobs(status, first_saved_at DESC)"
+                )
+                connection.execute("CREATE INDEX idx_jobs_title_company ON jobs(title, company)")
+                connection.execute(
+                    "CREATE UNIQUE INDEX idx_manual_job_fingerprint "
+                    "ON jobs(source_fingerprint) WHERE source='manual' AND source_fingerprint IS NOT NULL"
+                )
+                connection.commit()
+            except Exception:
+                connection.rollback()
+                raise
+            finally:
+                connection.execute("PRAGMA foreign_keys = ON")
+
+        connection.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_jobs_origin_normalized_url ON jobs(origin, normalized_url)"
+        )
+        connection.commit()
+
     def _connection(self) -> sqlite3.Connection:
-        connection = sqlite3.connect(self.database_path, timeout=10)
+        connection = sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
         connection.row_factory = sqlite3.Row
         connection.execute("PRAGMA foreign_keys = ON")
+        connection.execute(f"PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}")
         return connection
+
+    def _enable_wal(self) -> None:
+        """WAL lets the dashboard, the generation worker and the MCP server read while one writes."""
+        connection = sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
+        try:
+            connection.execute("PRAGMA journal_mode=WAL")
+            connection.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.Error:
+            pass  # e.g. a read-only or network location: keep the default journal
+        finally:
+            connection.close()
+
+    def backup_to(self, destination_directory: Path | str, *, keep: int = 14) -> Path:
+        """Consistent online copy (SQLite backup API), safe even while the app is writing."""
+        folder = Path(destination_directory).expanduser()
+        folder.mkdir(parents=True, exist_ok=True)
+        stamp = datetime.now(timezone.utc).strftime("%Y%m%d")
+        target = folder / f"jobs-{stamp}.sqlite3"
+        temporary = folder / f".jobs-{stamp}-{secrets.token_hex(4)}.tmp"
+        source = sqlite3.connect(self.database_path, timeout=SQLITE_BUSY_TIMEOUT_MS / 1000)
+        destination = sqlite3.connect(temporary)
+        try:
+            source.backup(destination)
+        finally:
+            destination.close()
+            source.close()
+        os.replace(temporary, target)
+        for old in sorted(folder.glob("jobs-*.sqlite3"))[:-keep] if keep > 0 else []:
+            old.unlink(missing_ok=True)
+        return target
 
     def _fetch_all(self, sql: str, parameters: tuple[object, ...] = ()) -> list[dict[str, object]]:
         connection: sqlite3.Connection | None = None
@@ -342,7 +538,8 @@ class JobStore:
                 ]
                 existing = connection.execute(
                     """SELECT * FROM jobs
-                       WHERE job_key = ? OR linkedin_job_id = ? OR normalized_url = ?""",
+                       WHERE job_key = ? OR linkedin_job_id = ?
+                          OR (normalized_url = ? AND origin != 'chatgpt')""",
                     (key, linkedin_job_id, record[2]),
                 ).fetchone()
                 if existing:
@@ -690,6 +887,70 @@ class JobStore:
             "SELECT * FROM jobs WHERE linkedin_job_id = ? OR job_key = ?", (job_id, job_id)
         )
 
+    def get_chatgpt_job_by_url(self, url: str) -> dict[str, object] | None:
+        """Return a compact ChatGPT-origin match for one canonical announcement URL."""
+        canonical_url = normalize_application_url(url)
+        legacy_url = canonical_url.rstrip("/")
+        return self._fetch_one(
+            """SELECT linkedin_job_id, origin, title, company, normalized_url FROM jobs
+               WHERE origin='chatgpt' AND normalized_url IN (?,?)
+               ORDER BY CASE WHEN normalized_url=? THEN 0 ELSE 1 END LIMIT 1""",
+            (canonical_url, legacy_url, canonical_url),
+        )
+
+    def list_known_job_urls(self, limit: int = 500) -> list[dict[str, object]]:
+        """Return compact URL records from every origin so external preparers can skip duplicates."""
+        if isinstance(limit, bool) or not isinstance(limit, int) or limit < 1 or limit > MAX_KNOWN_URLS:
+            raise JobStoreError(f"limit must be between 1 and {MAX_KNOWN_URLS}.")
+        return self._fetch_all(
+            """SELECT normalized_url, application_url, origin, title, company, first_saved_at
+               FROM jobs ORDER BY first_saved_at DESC, job_key LIMIT ?""",
+            (limit,),
+        )
+
+    def preparation_summary(self, days: int = 7) -> list[dict[str, object]]:
+        """Group AIconnector records by local calendar day, channel and scheduled run."""
+        if isinstance(days, bool) or not isinstance(days, int) or days < 1 or days > MAX_SUMMARY_DAYS:
+            raise JobStoreError(f"days must be between 1 and {MAX_SUMMARY_DAYS}.")
+        rows = self._fetch_all(
+            f"""SELECT j.linkedin_job_id AS job_id, j.title, j.company, j.first_saved_at,
+                       j.preparation_channel, j.preparation_run_id
+                FROM jobs AS j
+                WHERE j.origin='chatgpt' AND {ACTIVE_JOB_FILTER}
+                ORDER BY j.first_saved_at DESC, j.job_key"""
+        )
+        # The system's local zone matches what the user sees in the dashboard.
+        today = datetime.now(timezone.utc).astimezone().date()
+        groups: dict[tuple[str, str, str], dict[str, object]] = {}
+        for row in rows:
+            try:
+                saved = datetime.fromisoformat(str(row["first_saved_at"]))
+            except ValueError:
+                continue
+            if saved.tzinfo is None:
+                saved = saved.replace(tzinfo=timezone.utc)
+            local = saved.astimezone()
+            if (today - local.date()).days >= days:
+                continue
+            channel = str(row.get("preparation_channel") or "") or "legacy"
+            run_id = str(row.get("preparation_run_id") or "")
+            key = (local.date().isoformat(), channel, run_id)
+            group = groups.setdefault(key, {
+                "day": key[0], "channel": channel, "run_id": run_id,
+                "first_saved_local": local.isoformat(timespec="minutes"), "jobs": [],
+            })
+            if local.isoformat(timespec="minutes") < str(group["first_saved_local"]):
+                group["first_saved_local"] = local.isoformat(timespec="minutes")
+            jobs = group["jobs"]
+            assert isinstance(jobs, list)
+            jobs.append({"job_id": row["job_id"], "title": row["title"], "company": row["company"]})
+        result = sorted(groups.values(), key=lambda item: str(item["first_saved_local"]), reverse=True)
+        for group in result:
+            jobs = group["jobs"]
+            assert isinstance(jobs, list)
+            group["count"] = len(jobs)
+        return result
+
     def create_manual_job(
         self,
         description: str,
@@ -769,19 +1030,49 @@ class JobStore:
 
     def create_chatgpt_job(
         self, *, title: str, company: str, location: str, description: str,
-        application_url: str, cover_letter_text: str, role_analysis: str = "",
+        application_url: str, cover_letter_text: str, job_url: str | None = None,
+        role_analysis: str = "",
         company_analysis: str = "", personalization_notes: str = "",
         source_references: list[str] | None = None,
         document_contents: dict[str, bytes] | None = None,
+        preparation_channel: str = "",
+        preparation_run_id: str = "",
+        application_requirements: list[str] | None = None,
     ) -> tuple[dict[str, object], bool]:
-        """Persist one prepared ChatGPT opportunity without queueing API generation."""
-        canonical_url = normalize_application_url(application_url)
+        """Persist one externally prepared opportunity without queueing API generation.
+
+        Records come from the MCP save tool (AIconnector space). ``preparation_channel`` is
+        ``scheduled`` or ``chat`` for Claude Code runs and empty for legacy ChatGPT saves.
+        """
+        if preparation_channel is None:
+            preparation_channel = ""
+        if not isinstance(preparation_channel, str) or (
+                preparation_channel.strip() and preparation_channel.strip() not in PREPARATION_CHANNELS):
+            raise JobStoreError("preparation_channel must be scheduled or chat.")
+        preparation_channel = preparation_channel.strip()
+        requirements = normalize_application_requirements(application_requirements)
+        if preparation_run_id is None:
+            preparation_run_id = ""
+        if not isinstance(preparation_run_id, str):
+            raise JobStoreError("preparation_run_id must be text.")
+        preparation_run_id = preparation_run_id.strip()
+        if preparation_run_id and not PREPARATION_RUN_ID_PATTERN.fullmatch(preparation_run_id):
+            raise JobStoreError("preparation_run_id must be 1-64 letters, digits, dots, colons, dashes or underscores.")
+        if preparation_run_id and preparation_channel != "scheduled":
+            raise JobStoreError("preparation_run_id is only valid for scheduled preparations.")
+        agent_name = "ChatGPT" if not preparation_channel else "AIconnector"
+        announcement_url = application_url if job_url is None or (isinstance(job_url, str) and not job_url.strip()) else job_url
+        canonical_url = normalize_application_url(announcement_url)
+        canonical_application_url = normalize_application_url(application_url)
         values = {"title": title, "company": company, "location": location,
                   "description": description, "cover_letter_text": cover_letter_text,
                   "role_analysis": role_analysis, "company_analysis": company_analysis,
                   "personalization_notes": personalization_notes}
-        limits = {"title": 160, "company": 160, "location": 160,
-                  "description": 50_000, "cover_letter_text": 60_000,
+        limits = {"title": MAX_PREPARED_TITLE_CHARS,
+                  "company": MAX_PREPARED_COMPANY_CHARS,
+                  "location": MAX_PREPARED_LOCATION_CHARS,
+                  "description": MAX_PREPARED_DESCRIPTION_CHARS,
+                  "cover_letter_text": MAX_PREPARED_LETTER_CHARS,
                   "role_analysis": 20_000, "company_analysis": 20_000,
                   "personalization_notes": 20_000}
         clean: dict[str, str] = {}
@@ -798,8 +1089,10 @@ class JobStore:
             raise JobStoreError("The complete job description is required.")
         if "\x00" in clean["description"] or "\x00" in clean["cover_letter_text"]:
             raise JobStoreError("Job text contains invalid characters.")
-        references = source_references or []
-        if not isinstance(references, list) or any(not isinstance(item, str) or len(item) > 2000 for item in references):
+        references = [] if source_references is None else source_references
+        if (not isinstance(references, list) or len(references) > MAX_SOURCE_REFERENCE_COUNT or
+                any(not isinstance(item, str) or len(item) > MAX_SOURCE_REFERENCE_CHARS for item in references) or
+                sum(len(item) for item in references if isinstance(item, str)) > MAX_SOURCE_REFERENCE_TOTAL_CHARS):
             raise JobStoreError("source_references must be a list of text URLs or citations.")
         documents = document_contents or {}
         if document_contents is not None and set(documents) != {"pdf", "docx"}:
@@ -814,7 +1107,12 @@ class JobStore:
         final_directory: Path | None = None
         try:
             connection.execute("BEGIN IMMEDIATE")
-            duplicate = connection.execute("SELECT * FROM jobs WHERE normalized_url=?", (canonical_url,)).fetchone()
+            legacy_url = canonical_url.rstrip("/")
+            duplicate = connection.execute(
+                "SELECT * FROM jobs WHERE origin='chatgpt' AND normalized_url IN (?,?) "
+                "ORDER BY CASE WHEN normalized_url=? THEN 0 ELSE 1 END LIMIT 1",
+                (canonical_url, legacy_url, canonical_url),
+            ).fetchone()
             if duplicate is not None:
                 connection.commit()
                 return _serialize_row(duplicate), False
@@ -823,17 +1121,20 @@ class JobStore:
                 """INSERT INTO jobs (job_key,linkedin_job_id,normalized_url,title,company,location,
                    linkedin_url,description,description_complete,status,first_saved_at,last_seen_at,last_changed_at,
                    suppress_auto_generation,linkedin_saved,source,origin,application_url,application_status,
-                   application_status_updated_at,source_references)
-                   VALUES (?,?,?,?,?,?, '', ?,1,'NEW',?,?,?,1,0,'manual','chatgpt',?,'NOT_APPLIED','',?)""",
+                   application_status_updated_at,source_references,preparation_channel,preparation_run_id,
+                   application_requirements)
+                   VALUES (?,?,?,?,?,?, ?, ?,1,'NEW',?,?,?,1,0,'manual','chatgpt',?,'NOT_APPLIED','',?,?,?,?)""",
                 (local_id, local_id, canonical_url, clean["title"], clean["company"], clean["location"],
-                 clean["description"], now, now, now, canonical_url, json.dumps(references, ensure_ascii=False)),
+                 canonical_url, clean["description"], now, now, now, canonical_application_url,
+                 json.dumps(references, ensure_ascii=False), preparation_channel, preparation_run_id,
+                 json.dumps(requirements, ensure_ascii=False)),
             )
             connection.execute(
                 """INSERT INTO job_materials (linkedin_job_id,company_analysis,role_analysis,
                    personalization_notes,cover_letter_text,agent_name,updated_at)
-                   VALUES (?,?,?,?,?,'ChatGPT',?)""",
+                   VALUES (?,?,?,?,?,?,?)""",
                 (local_id, clean["company_analysis"], clean["role_analysis"],
-                 clean["personalization_notes"], clean["cover_letter_text"], now),
+                 clean["personalization_notes"], clean["cover_letter_text"], agent_name, now),
             )
             if documents:
                 data_root = self.database_path.parent.resolve()
@@ -899,6 +1200,36 @@ class JobStore:
             row = connection.execute("SELECT * FROM jobs WHERE linkedin_job_id=? OR job_key=?", (job_id, job_id)).fetchone()
             assert row is not None
             return _serialize_row(row)
+        finally:
+            connection.close()
+
+    def set_application_requirements(self, job_id: str, requirements: list[str]) -> dict[str, object]:
+        """Replace the extra documents to send for one job (an empty list clears them)."""
+        clean = normalize_application_requirements(requirements)
+        connection = self._connection()
+        try:
+            cursor = connection.execute(
+                "UPDATE jobs SET application_requirements=? WHERE linkedin_job_id=? OR job_key=?",
+                (json.dumps(clean, ensure_ascii=False), job_id, job_id),
+            )
+            if cursor.rowcount == 0:
+                raise JobStoreError(f"No saved job found with ID {job_id}.")
+            connection.commit()
+            row = connection.execute("SELECT * FROM jobs WHERE linkedin_job_id=? OR job_key=?", (job_id, job_id)).fetchone()
+            assert row is not None
+            return _serialize_row(row)
+        finally:
+            connection.close()
+
+    def mark_letter_downloaded(self, job_id: str) -> None:
+        """Record that a cover-letter file of this job was downloaded or exported."""
+        connection = self._connection()
+        try:
+            connection.execute(
+                "UPDATE jobs SET letter_downloaded_at=? WHERE linkedin_job_id=? OR job_key=?",
+                (_utc_now(), job_id, job_id),
+            )
+            connection.commit()
         finally:
             connection.close()
 
@@ -972,21 +1303,34 @@ class JobStore:
             connection.close()
 
     def get_dashboard_jobs(
-        self, *, query: str = "", status: str | None = None, limit: int = 1000
+        self, *, query: str = "", status: str | None = None, limit: int = 1000,
+        workspace: str | None = None,
     ) -> list[dict[str, object]]:
         """Return compact job rows and letter counts for the local dashboard."""
         if limit < 1 or limit > 1000:
             raise JobStoreError("limit must be between 1 and 1000.")
         if status is not None and status not in JOB_STATUSES:
             raise JobStoreError(f"status must be one of: {', '.join(JOB_STATUSES)}.")
+        if workspace not in (None, "linkedin", "openai", "aiconnector"):
+            raise JobStoreError("workspace must be linkedin or aiconnector.")
         query = query.strip()
         pattern = f"%{query}%" if query else None
+        workspace_filter = ""
+        parameters: list[object] = [status, status]
+        # "openai" is the legacy name of the AIconnector space; both read origin='chatgpt' rows.
+        if workspace in ("openai", "aiconnector"):
+            workspace_filter = "AND j.origin='chatgpt'"
+        elif workspace == "linkedin":
+            workspace_filter = "AND j.origin!='chatgpt'"
+        parameters.extend((pattern, pattern, pattern, pattern, pattern, limit))
         return self._fetch_all(
             f"""SELECT j.linkedin_job_id, j.linkedin_job_id AS job_id, j.source, j.origin,
                       j.title, j.company, j.location,
                       j.linkedin_saved,
                       j.linkedin_url, j.application_url, j.application_status,
                       j.status, j.first_saved_at, j.last_seen_at, j.last_changed_at,
+                      j.preparation_channel, j.preparation_run_id,
+                      j.application_requirements, j.letter_downloaded_at,
                       substr(j.description, 1, 260) AS description_preview,
                       CASE WHEN m.linkedin_job_id IS NULL THEN 0 ELSE 1 END AS has_materials,
                       CASE WHEN TRIM(COALESCE(m.cover_letter_text,'')) != '' THEN 1 ELSE 0 END AS has_cover_letter,
@@ -996,6 +1340,7 @@ class JobStore:
                LEFT JOIN cover_letters AS c ON c.linkedin_job_id = j.linkedin_job_id
                 WHERE {ACTIVE_JOB_FILTER}
                   AND (? IS NULL OR j.status = ?)
+                  {workspace_filter}
                  AND (? IS NULL OR j.title LIKE ? COLLATE NOCASE
                       OR j.company LIKE ? COLLATE NOCASE
                       OR j.location LIKE ? COLLATE NOCASE
@@ -1004,7 +1349,7 @@ class JobStore:
                ORDER BY CASE j.status WHEN 'NEW' THEN 0 WHEN 'PROCESSED' THEN 1 ELSE 2 END,
                         j.first_saved_at DESC, j.title COLLATE NOCASE
                LIMIT ?""",
-            (status, status, pattern, pattern, pattern, pattern, pattern, limit),
+            tuple(parameters),
         )
 
     def get_linkedin_job_ids(self, *, include_unsaved: bool = False) -> set[str]:

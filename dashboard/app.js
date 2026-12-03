@@ -1,6 +1,7 @@
 "use strict";
+const MAX_KNOWLEDGE_EXAMPLES = 30;
 
-const state = { jobs: [], selectedId: null, detail: null, toastTimer: null, searchTimer: null, dirty: false, materialsRevision: 0, detailRequest: 0, lastSearch: "", lastStatus: "", sortOrder: "newest", profileHasCv: false, directoryHandle: null, aiSettings: null, aiAgents: [], aiModels: [], aiKeyConfigured: false, diagnosticEvents: [], diagnosticSince: new Date().toISOString(), knowledgeCount: 0, bulkPlanToken: null, bulkBatchId: null, bulkPollTimer: null };
+const state = { jobs: [], selectedId: null, detail: null, toastTimer: null, searchTimer: null, dirty: false, materialsRevision: 0, detailRequest: 0, jobsRequest: 0, workspace: "linkedin", lastWorkspace: "linkedin", lastSearch: "", lastStatus: "", sortOrder: "newest", profileHasCv: false, directoryHandle: null, aiSettings: null, aiAgents: [], aiModels: [], aiKeyConfigured: false, diagnosticEvents: [], diagnosticSince: new Date().toISOString(), knowledgeCount: 0, bulkPlanToken: null, bulkBatchId: null, bulkPollTimer: null };
 const byId = (id) => document.getElementById(id);
 const jobIdentity = (job) => String(job?.job_id || job?.linkedin_job_id || "");
 const DIRECTORY_DB_NAME = "job-letter-studio-settings";
@@ -130,6 +131,8 @@ function generationErrorDescription(code) {
     input_too_large: "CV, annuncio o istruzioni troppo lunghi",
     local_input: "Controlla CV e profilo candidato",
     internal_error: "Errore interno; consulta Diagnostica e log",
+    expired: "Annuncio segnato come scaduto: nessuna generazione automatica",
+    possible_duplicate: "Possibile duplicato di un annuncio già fatto: rigenera a mano se serve",
   })[code] || "Controlla Diagnostica e log";
 }
 
@@ -156,6 +159,72 @@ function compareSavedJobs(a, b) {
   return byDate || jobIdentity(a).localeCompare(jobIdentity(b));
 }
 
+function letterProgress(job) {
+  if (job.application_status === "APPLIED") return { state: "sent", label: "Candidatura inviata" };
+  if (job.letter_downloaded_at) return { state: "downloaded", label: "Cover letter scaricata" };
+  return { state: "pending", label: "Cover letter non ancora scaricata" };
+}
+
+function applicationRequirements(job) {
+  return Array.isArray(job?.application_requirements) ? job.application_requirements.filter(Boolean) : [];
+}
+
+function preparationChannel(job) {
+  return ["scheduled", "chat"].includes(job.preparation_channel) ? job.preparation_channel : "legacy";
+}
+
+function channelLabel(channel) {
+  return channel === "scheduled" ? "Programmata" : channel === "chat" ? "Chat" : "ChatGPT";
+}
+
+function localDayKey(date) {
+  return `${date.getFullYear()}-${String(date.getMonth() + 1).padStart(2, "0")}-${String(date.getDate()).padStart(2, "0")}`;
+}
+
+function dayHeading(date) {
+  const today = new Date();
+  const yesterday = new Date(today.getFullYear(), today.getMonth(), today.getDate() - 1);
+  if (localDayKey(date) === localDayKey(today)) return "Oggi";
+  if (localDayKey(date) === localDayKey(yesterday)) return "Ieri";
+  const options = { weekday: "short", day: "numeric", month: "short" };
+  if (date.getFullYear() !== today.getFullYear()) options.year = "numeric";
+  return new Intl.DateTimeFormat("it-IT", options).format(date);
+}
+
+// AIconnector list: one heading per local day and one sub-heading per scheduled run or chat batch.
+// Groups are runs of consecutive rows in the chosen sort order, so every heading sits directly above
+// exactly the rows it counts (an interleaved chat save splits a run into two honest groups).
+function preparationGroupHeadings(sortedJobs) {
+  const groups = [];
+  let group = null;
+  for (const job of sortedJobs) {
+    const parsed = new Date(job.first_saved_at || "");
+    const valid = !Number.isNaN(parsed.valueOf());
+    const day = valid ? localDayKey(parsed) : "unknown";
+    const channel = preparationChannel(job);
+    const key = `${day}|${channel}|${channel === "scheduled" ? job.preparation_run_id || "" : ""}`;
+    if (!group || group.key !== key) {
+      group = { key, day, channel, label: valid ? dayHeading(parsed) : "Data non disponibile", jobs: [], earliest: null };
+      groups.push(group);
+    }
+    group.jobs.push(job);
+    if (valid && (!group.earliest || parsed < group.earliest)) group.earliest = parsed;
+  }
+  const headings = new Map();
+  let previousDay = null;
+  for (const group of groups) {
+    const count = group.jobs.length;
+    const time = group.earliest && group.channel === "scheduled"
+      ? ` ${new Intl.DateTimeFormat("it-IT", { hour: "2-digit", minute: "2-digit" }).format(group.earliest)}` : "";
+    headings.set(jobIdentity(group.jobs[0]), {
+      day: group.day !== previousDay ? group.label : "",
+      run: `${channelLabel(group.channel)}${time} · ${count} ${count === 1 ? "lettera" : "lettere"}`,
+    });
+    previousDay = group.day;
+  }
+  return headings;
+}
+
 function initializeJobSorting() {
   const control = byId("job-sort");
   try {
@@ -170,18 +239,93 @@ function initializeJobSorting() {
   });
 }
 
+// "openai" is the former name of the AIconnector space; old links and stored choices still work.
+function normalizeWorkspace(value) {
+  if (value === "openai") return "aiconnector";
+  return ["linkedin", "aiconnector"].includes(value) ? value : null;
+}
+
+function initializeWorkspace() {
+  const requested = normalizeWorkspace(new URLSearchParams(window.location.search).get("workspace"));
+  let saved = "linkedin";
+  try {
+    const stored = normalizeWorkspace(localStorage.getItem("job-letter-studio-workspace"));
+    if (stored) saved = stored;
+  } catch { /* The LinkedIn space remains the default when storage is unavailable. */ }
+  state.workspace = requested || saved;
+  state.lastWorkspace = state.workspace;
+  renderWorkspaceChrome();
+}
+
+function renderWorkspaceChrome() {
+  const aiconnector = state.workspace === "aiconnector";
+  byId("workspace-name").textContent = aiconnector ? "AIconnector" : "LinkedIn";
+  byId("workspace-list-title").textContent = aiconnector ? "Cover letter preparate" : "Annunci salvati";
+  for (const button of document.querySelectorAll(".workspace-choice")) {
+    const selected = button.dataset.workspace === state.workspace;
+    button.classList.toggle("selected", selected);
+    button.setAttribute("aria-pressed", String(selected));
+  }
+  byId("add-manual-job").hidden = aiconnector;
+  byId("sync-button").hidden = aiconnector;
+  byId("workspace-footer-note").textContent = aiconnector
+    ? "Qui trovi le lettere preparate da Claude (programmata o chat). L’invio resta manuale."
+    : "LinkedIn viene solo letto. L’app non invia le tue lettere.";
+}
+
+async function switchWorkspace(requestedWorkspace) {
+  const nextWorkspace = normalizeWorkspace(requestedWorkspace);
+  if (!nextWorkspace || nextWorkspace === state.workspace) return;
+  const previousWorkspace = state.workspace;
+  state.workspace = nextWorkspace;
+  state.detailRequest += 1;
+  renderWorkspaceChrome();
+  try {
+    const result = await loadJobs({ preserveSelection: false });
+    if (result === false) {
+      state.workspace = previousWorkspace;
+      renderWorkspaceChrome();
+      renderJobs();
+      return;
+    }
+    if (result === null) return;
+    state.lastWorkspace = nextWorkspace;
+    try { localStorage.setItem("job-letter-studio-workspace", nextWorkspace); } catch { /* The selector remains usable for this session. */ }
+    const params = new URLSearchParams(window.location.search);
+    params.set("workspace", nextWorkspace);
+    window.history.replaceState(null, "", `${window.location.pathname}?${params.toString()}${window.location.hash}`);
+  } catch (error) {
+    state.workspace = previousWorkspace;
+    renderWorkspaceChrome();
+    renderJobs();
+    showToast(error, true);
+  }
+}
+
 function renderJobs() {
   const list = byId("job-list");
   list.replaceChildren();
   byId("job-count").textContent = String(state.jobs.length);
   byId("result-count").textContent = state.jobs.length ? `${state.jobs.length} risultati` : "";
   if (!state.jobs.length) {
-    list.append(element("p", "list-empty", "Nessun annuncio corrisponde alla ricerca. Prova a cambiare filtro."));
+    list.append(element("p", "list-empty", state.workspace === "aiconnector"
+      ? "Le cover letter preparate da Claude appariranno qui, divise per giorno, dopo la prossima esecuzione programmata o una richiesta in chat."
+      : "Nessun annuncio corrisponde alla ricerca. Prova a cambiare filtro."));
     return;
   }
 
   const sortedJobs = [...state.jobs].sort(compareSavedJobs);
+  const groupHeadings = state.workspace === "aiconnector" ? preparationGroupHeadings(sortedJobs) : new Map();
   for (const job of sortedJobs) {
+    const heading = groupHeadings.get(jobIdentity(job));
+    if (heading) {
+      // Headings live inside list items so the role="list" container keeps a valid structure.
+      const headingItem = element("div", "job-group-heading");
+      headingItem.setAttribute("role", "listitem");
+      if (heading.day) headingItem.append(element("h3", "job-group-day", heading.day));
+      headingItem.append(element("p", "job-group-run", heading.run));
+      list.append(headingItem);
+    }
     const jobId = jobIdentity(job);
     const selected = state.selectedId === jobId;
     const item = element("div", `job-row-item${selected ? " selected" : ""}`);
@@ -189,18 +333,40 @@ function renderJobs() {
     const row = element("button", `job-row${selected ? " selected" : ""}`);
     row.type = "button";
     row.setAttribute("aria-current", selected ? "true" : "false");
+    const prepared = job.origin === "chatgpt";
     const top = element("span", "job-row-top");
     top.append(element("h3", "", job.title || "Ruolo non disponibile"));
-    const badge = element("span", "status-badge", displayStatus(job.status));
-    badge.dataset.status = job.status;
-    top.append(badge);
+    if (prepared) {
+      // Prepared letters: a dot replaces the "Da valutare" badge (yellow = not downloaded,
+      // green = downloaded, green with check = application sent).
+      const progress = letterProgress(job);
+      const dot = element("span", "letter-progress-dot", progress.state === "sent" ? "✓" : "");
+      dot.dataset.progress = progress.state;
+      dot.title = progress.label;
+      dot.setAttribute("role", "img");
+      dot.setAttribute("aria-label", progress.label);
+      top.append(dot);
+    } else {
+      const badge = element("span", "status-badge", displayStatus(job.status));
+      badge.dataset.status = job.status;
+      top.append(badge);
+    }
     row.append(top);
-    row.append(element("p", "job-row-company", job.company || "Azienda non indicata"));
-    if (job.origin === "chatgpt") row.append(element("span", "job-source-badge", "Preparata in ChatGPT"));
-    else if (job.source === "manual") row.append(element("span", "job-source-badge", "Inserita manualmente"));
-    const generation = element("span", "job-generation", displayGeneration(job.generation));
-    generation.dataset.state = job.generation?.state || "PENDING";
-    row.append(generation);
+    const company = element("p", "job-row-company");
+    company.append(element("span", "job-row-company-name", job.company || "Azienda non indicata"));
+    if (prepared) {
+      const channel = preparationChannel(job);
+      const channelTag = element("span", "job-row-channel", channelLabel(channel));
+      channelTag.dataset.channel = channel;
+      company.append(channelTag);
+    }
+    row.append(company);
+    if (!prepared) {
+      if (job.source === "manual") row.append(element("span", "job-source-badge", "Inserita manualmente"));
+      const generation = element("span", "job-generation", displayGeneration(job.generation));
+      generation.dataset.state = job.generation?.state || "PENDING";
+      row.append(generation);
+    }
     const bottom = element("span", "job-row-bottom");
     bottom.append(element("span", "job-row-location", job.location || "Sede non indicata"));
     const date = savedDate(job.first_saved_at);
@@ -238,20 +404,24 @@ function renderJobs() {
 }
 
 async function loadJobs({ preserveSelection = true } = {}) {
+  const requestId = ++state.jobsRequest;
+  const workspace = state.workspace;
   const params = new URLSearchParams();
   const query = byId("search-input").value.trim();
   const status = byId("status-filter").value;
+  params.set("workspace", workspace);
   if (query) params.set("q", query);
   if (status) params.set("status", status);
   byId("job-list").replaceChildren(element("div", "loading-state", "Carico gli annunci salvati…"));
   const payload = await request(`/api/jobs?${params}`);
+  if (requestId !== state.jobsRequest || workspace !== state.workspace) return null;
   const nextJobs = payload.jobs;
   const visibleSelection = nextJobs.some((job) => jobIdentity(job) === state.selectedId);
   if (state.dirty && nextJobs.length && !visibleSelection) {
     if (!window.confirm("Hai modifiche non salvate per l’annuncio selezionato. Scartarle e cambiare annuncio?")) {
       byId("search-input").value = state.lastSearch;
       byId("status-filter").value = state.lastStatus;
-      return loadJobs({ preserveSelection: true });
+      return false;
     }
     state.dirty = false;
   }
@@ -259,12 +429,13 @@ async function loadJobs({ preserveSelection = true } = {}) {
     if (!window.confirm("La ricerca non mostra annunci e hai modifiche non salvate. Scartarle?")) {
       byId("search-input").value = state.lastSearch;
       byId("status-filter").value = state.lastStatus;
-      return loadJobs({ preserveSelection: true });
+      return false;
     }
     state.dirty = false;
   }
   state.lastSearch = query;
   state.lastStatus = status;
+  state.lastWorkspace = workspace;
   state.jobs = nextJobs;
   renderJobs();
   if (!state.jobs.length) {
@@ -272,11 +443,12 @@ async function loadJobs({ preserveSelection = true } = {}) {
     state.detail = null;
     byId("job-detail").classList.add("hidden");
     byId("empty-selection").classList.remove("hidden");
-    return;
+    return true;
   }
   const selectionIsVisible = state.jobs.some((job) => jobIdentity(job) === state.selectedId);
   if (!preserveSelection || !selectionIsVisible) await selectJob(jobIdentity(state.jobs[0]));
   else renderJobs();
+  return true;
 }
 
 async function createManualJob(event) {
@@ -330,10 +502,11 @@ async function selectJob(jobId) {
   state.chatProposal = null;
   state.selectedId = jobId;
   const detailRequest = ++state.detailRequest;
+  const workspace = state.workspace;
   renderJobs();
   try {
     const detail = await request(`/api/jobs/${encodeURIComponent(jobId)}`);
-    if (state.selectedId !== jobId || state.detailRequest !== detailRequest) return;
+    if (state.selectedId !== jobId || state.detailRequest !== detailRequest || state.workspace !== workspace) return;
     state.detail = detail;
     renderDetail(!state.dirty);
   } catch (error) {
@@ -386,10 +559,11 @@ function renderDetail(scroll = false) {
   byId("job-detail").classList.remove("hidden");
   byId("detail-company").textContent = job.company || "Azienda non indicata";
   byId("detail-title").textContent = job.title || "Ruolo non disponibile";
-  byId("detail-location").textContent = job.location || "Sede non indicata";
+  byId("detail-location").textContent = job.location ? ` · ${job.location}` : " · Sede non indicata";
   const status = byId("detail-status");
   status.textContent = displayStatus(job.status);
   status.dataset.status = job.status;
+  status.classList.toggle("hidden", job.origin === "chatgpt");
   const generationStatus = byId("generation-detail-status");
   generationStatus.textContent = displayGeneration(generation)
     + (generation?.error_code === "auto_age_limit" && generation?.stage ? ` · ${generation.stage}` : "")
@@ -397,32 +571,54 @@ function renderDetail(scroll = false) {
     + (generation?.state === "ERROR" && generation.error_request_id
       ? ` · ID diagnostica: ${generation.error_request_id}` : "");
   generationStatus.classList.toggle("is-error", generation?.state === "ERROR");
+  // "Da rivedere"/"pronta" are noise under the announcement: show the line only for real problems.
+  generationStatus.classList.toggle("hidden", !["ERROR", "STALE"].includes(generation?.state));
   const preparedExternally = job.origin === "chatgpt";
   byId("regenerate-job").disabled = preparedExternally || generation?.state === "RUNNING";
-  byId("regenerate-job").textContent = preparedExternally ? "Lettera preparata in ChatGPT" : generation?.state === "ERROR" ? "Riprova analisi e lettera" : "Rigenera analisi e lettera";
+  const isDraft = String(generation?.gaps || "").includes("Bozza automatica senza revisione AI");
+  // Short visible labels keep the action column compact; the full action stays in the tooltip.
+  // No aria-label here: the accessible name must match the visible text (WCAG 2.5.3).
+  const [regenerateLabel, regenerateTitle] = preparedExternally
+    ? ["Lettera pronta", `Lettera preparata da ${preparationChannel(job) === "legacy" ? "ChatGPT" : "AIconnector"}`]
+    : generation?.state === "ERROR" ? ["Riprova", "Riprova analisi e lettera"]
+    : isDraft ? ["Prepara invio", "Prepara per l’invio (revisione completa)"]
+    : ["Rigenera", "Rigenera analisi e lettera"];
+  byId("regenerate-job").textContent = regenerateLabel;
+  byId("regenerate-job").title = regenerateTitle;
   byId("generation-gaps").textContent = generation?.gaps ? `Da verificare: ${generation.gaps}` : "";
   byId("generation-gaps").classList.toggle("hidden", !generation?.gaps);
   const link = byId("linkedin-link");
-  const applicationUrl = job.application_url || job.linkedin_url;
-  if (!applicationUrl) {
+  const isWebUrl = (value) => typeof value === "string" && /^https:\/\//i.test(value);
+  const announcementUrl = [job.linkedin_url, job.normalized_url, job.application_url].find(isWebUrl) || "";
+  if (!announcementUrl) {
     link.removeAttribute("href");
     link.classList.add("hidden");
   } else {
-    link.href = applicationUrl;
+    link.href = announcementUrl;
     link.setAttribute("aria-label", `Apri annuncio: ${job.title}`);
     link.classList.remove("hidden");
   }
+  const applicationLink = byId("application-link");
+  if (isWebUrl(job.application_url) && job.application_url !== announcementUrl) {
+    applicationLink.href = job.application_url;
+    applicationLink.setAttribute("aria-label", `Apri candidatura: ${job.title}`);
+    applicationLink.classList.remove("hidden");
+  } else {
+    applicationLink.removeAttribute("href");
+    applicationLink.classList.add("hidden");
+  }
   const applicationSent = job.application_status === "APPLIED";
-  byId("application-status-label").textContent = `Stato candidatura: ${applicationSent ? "inviata" : job.application_status === "REJECTED" ? "rifiutata" : "non inviata"}`;
   byId("mark-application-sent").disabled = applicationSent;
-  byId("mark-application-sent").textContent = applicationSent ? "Candidatura inviata" : "Segna come inviata";
+  byId("mark-application-sent").textContent = applicationSent ? "Inviata ✓" : "Segna inviata";
+  byId("mark-application-sent").title = applicationSent ? "Candidatura inviata" : "Segna come inviata";
+  renderRequirements(job);
   if (!state.dirty) {
   setCopy("company-analysis", materials?.company_analysis, "L’analisi aziendale apparirà qui quando importerai il risultato dell’agente.");
   setCopy("personalization-notes", materials?.personalization_notes, "Qui vedrai perché la lettera è stata adattata a questa azienda e a questo ruolo.");
   }
   byId("job-description").textContent = job.description || "Descrizione non disponibile nella copia locale.";
   if (!state.dirty) byId("cover-letter-text").value = materials?.cover_letter_text || "";
-  byId("add-letter-to-knowledge").disabled = !String(materials?.cover_letter_text || "").trim() || state.knowledgeCount >= 10;
+  byId("add-letter-to-knowledge").disabled = !String(materials?.cover_letter_text || "").trim() || state.knowledgeCount >= MAX_KNOWLEDGE_EXAMPLES;
   byId("export-letter-text").disabled = state.dirty || !materials?.cover_letter_text;
   byId("export-letter-word").disabled = state.dirty || !materials?.cover_letter_text;
   if (!state.dirty) byId("agent-source").value = materials?.agent_name || "";
@@ -435,6 +631,7 @@ function renderDetail(scroll = false) {
   renderResearch(state.detail.research);
   renderLaya(state.detail.local_decisions);
   renderFeedbackHistory(state.detail.feedback || []);
+  byId("application-tracking").value = state.detail.tracking?.status || "";
   if (byId("folder-hint")) byId("folder-hint").textContent = state.directoryHandle
     ? `Archivio interno: data/cover_letters/${jobIdentity(job)}/ · Download: ${state.directoryHandle.name}/[azienda - posizione - ID]/`
     : `Archivio interno: data/cover_letters/${jobIdentity(job)}/ · Per scegliere la cartella di download, apri Impostazioni.`;
@@ -445,6 +642,66 @@ function renderDetail(scroll = false) {
   byId("materials-feedback").className = "inline-feedback";
   }
   if (scroll && !state.dirty) byId("detail-area").scrollTo({ top: 0, behavior: "smooth" });
+}
+
+function renderRequirements(job) {
+  const requirements = applicationRequirements(job);
+  const alert = byId("requirements-alert");
+  alert.classList.toggle("hidden", !requirements.length);
+  alert.title = requirements.length
+    ? `Da inviare oltre a CV e cover letter: ${requirements.join("; ")}`
+    : "Da inviare oltre a CV e cover letter";
+  const list = byId("requirements-list");
+  list.replaceChildren(...requirements.map((item) => element("li", "", item)));
+  if (!requirements.length) list.append(element("li", "requirements-empty", "Solo CV e cover letter."));
+  byId("requirements-editor").value = requirements.join("\n");
+  if (!requirements.length) closeRequirements();
+}
+
+function openRequirements() {
+  byId("requirements-popover").classList.remove("hidden");
+  byId("requirements-alert").setAttribute("aria-expanded", "true");
+}
+
+function closeRequirements() {
+  byId("requirements-popover").classList.add("hidden");
+  byId("requirements-alert").setAttribute("aria-expanded", "false");
+}
+
+async function saveRequirements() {
+  const jobId = state.selectedId;
+  if (!jobId) return;
+  const requirements = byId("requirements-editor").value.split("\n").map((line) => line.trim()).filter(Boolean);
+  try {
+    const result = await request(`/api/jobs/${encodeURIComponent(jobId)}/application-requirements`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ requirements }),
+    });
+    if (state.detail?.job && jobIdentity(state.detail.job) === jobId) {
+      state.detail.job.application_requirements = result.job.application_requirements;
+      renderRequirements(state.detail.job);
+    }
+    const listed = state.jobs.find((item) => jobIdentity(item) === jobId);
+    if (listed) listed.application_requirements = result.job.application_requirements;
+    showToast(requirements.length ? "Documenti da inviare aggiornati." : "Rimosso: bastano CV e cover letter.");
+  } catch (error) {
+    showToast(error, true);
+  }
+}
+
+async function recordLetterDownloaded(jobId) {
+  if (!jobId) return;
+  try {
+    const result = await request(`/api/jobs/${encodeURIComponent(jobId)}/letter-downloaded`, { method: "POST" });
+    const downloadedAt = result?.job?.letter_downloaded_at || new Date().toISOString();
+    const listed = state.jobs.find((item) => jobIdentity(item) === jobId);
+    if (listed) listed.letter_downloaded_at = downloadedAt;
+    if (state.detail?.job && jobIdentity(state.detail.job) === jobId) state.detail.job.letter_downloaded_at = downloadedAt;
+    renderJobs();
+  } catch {
+    // The file is already delivered; a missing download mark only affects the list dot.
+  }
 }
 
 function renderLaya(result) {
@@ -633,7 +890,7 @@ function renderFiles(letters) {
     card.append(icon);
     const meta = element("div", "file-meta");
     meta.append(element("strong", "", `Cover letter · v${String(letter.version).padStart(2, "0")}`));
-    meta.append(element("span", "", `${letter.original_filename} · ${shortDate(letter.created_at)}`));
+    meta.append(element("span", "", `${letter.download_filename || letter.original_filename} · ${shortDate(letter.created_at)}`));
     card.append(meta);
     const actions = element("div", "file-actions");
     const baseUrl = `/api/letters/${letter.id}/file`;
@@ -739,7 +996,11 @@ async function submitLetterFeedback() {
     });
     state.detail.feedback = result.feedback || [];
     renderFeedbackHistory(state.detail.feedback);
-    resultNode.textContent = `Commento salvato per la versione ${result.version}. Per richiedere una revisione usa “Rigenera analisi e lettera”.`;
+    resultNode.textContent = `Commento salvato per la versione ${result.version}.` +
+      (result.added_to_examples ? " Voto alto: la lettera è stata aggiunta agli esempi di stile." :
+        (result.example_note && Number(byId("letter-rating").value) >= 8 ? ` Non aggiunta agli esempi: ${result.example_note}` : "")) +
+      " I commenti ripetuti diventano regole per le prossime lettere.";
+    if (result.added_to_examples) await loadKnowledge();
     resultNode.className = "inline-feedback is-success";
   } catch (error) {
     resultNode.textContent = errorForDisplay(error);
@@ -751,7 +1012,7 @@ async function submitLetterFeedback() {
 async function addCurrentLetterToKnowledge() {
   if (!state.selectedId) return;
   if (state.dirty) return showToast("Salva prima le modifiche manuali della cover letter.", true);
-  if (state.knowledgeCount >= 10) return showToast("Cover Letter knowledge è piena: rimuovi o sostituisci un esempio.", true);
+  if (state.knowledgeCount >= MAX_KNOWLEDGE_EXAMPLES) return showToast("Cover Letter knowledge è piena: rimuovi o sostituisci un esempio.", true);
   if (!window.confirm("Aggiungere la cover letter attuale a Cover Letter knowledge come esempio di stile?")) return;
   const button = byId("add-letter-to-knowledge");
   button.disabled = true;
@@ -769,7 +1030,7 @@ async function addCurrentLetterToKnowledge() {
     button.disabled = false;
     if (state.detail) {
       const hasLetter = Boolean(String(state.detail.materials?.cover_letter_text || "").trim());
-      byId("add-letter-to-knowledge").disabled = !hasLetter || state.knowledgeCount >= 10;
+      byId("add-letter-to-knowledge").disabled = !hasLetter || state.knowledgeCount >= MAX_KNOWLEDGE_EXAMPLES;
     }
   }
 }
@@ -858,10 +1119,15 @@ async function exportEditedLetter(fileFormat = "pdf") {
       throw new Error(payload.error || "Esportazione non riuscita; testo conservato.");
     }
     const blob = await response.blob();
-    const job = state.detail?.job || state.jobs.find((item) => jobIdentity(item) === jobId) || {};
-    const filename = jobDocumentBaseName(job) + "." + fileFormat;
-    await deliverDocument(blob, filename, job);
+    // The export archived a new version: reload first so its readable name is known.
     state.detail = await request("/api/jobs/" + encodeURIComponent(jobId));
+    const job = state.detail?.job || state.jobs.find((item) => jobIdentity(item) === jobId) || {};
+    const newest = (state.detail.cover_letters || [])
+      .filter((letter) => String(letter.file_format).toLowerCase() === fileFormat)
+      .sort((a, b) => Number(b.version) - Number(a.version) || Number(b.id) - Number(a.id))[0];
+    const filename = newest?.download_filename || jobDocumentBaseName(job) + "." + fileFormat;
+    await deliverDocument(blob, filename, job);
+    await recordLetterDownloaded(jobId);
     renderFiles(state.detail.cover_letters || []);
   } catch (error) {
     showToast(error, true);
@@ -1118,8 +1384,9 @@ async function downloadLetter(letter) {
   const blob = await response.blob();
   const format = String(letter.file_format).toLowerCase();
   const job = state.detail?.job || state.jobs.find((item) => jobIdentity(item) === state.selectedId) || {};
-  const filename = jobDocumentBaseName(job) + "." + format;
+  const filename = letter.download_filename || jobDocumentBaseName(job) + "." + format;
   await deliverDocument(blob, filename, job);
+  await recordLetterDownloaded(jobIdentity(job) || state.selectedId);
 }
 
 function renderGenerationQueue(queue) {
@@ -1754,18 +2021,43 @@ async function regenerateJob() {
 }
 
 let lastGenerationSignature = "";
+// Poll every 5 s while letters are running, every 30 s when idle, and not at all while the tab
+// is hidden (an immediate refresh happens when it becomes visible again).
+let statusPollTimer = null;
+let generationActive = false;
+function scheduleStatusPolling() {
+  window.clearTimeout(statusPollTimer);
+  if (document.visibilityState === "hidden") return;
+  statusPollTimer = window.setTimeout(async () => {
+    await refreshGenerationStatus().catch(() => {});
+    scheduleStatusPolling();
+  }, generationActive ? 5000 : 30000);
+}
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "visible") refreshGenerationStatus().catch(() => {}).finally(scheduleStatusPolling);
+  else window.clearTimeout(statusPollTimer);
+});
+
 async function refreshGenerationStatus() {
   const result = await request("/api/ai/status");
+  const counts = result.summary?.counts || {};
+  const wasActive = generationActive;
+  generationActive = Number(counts.RUNNING || 0) + Number(counts.PENDING || 0) + Number(counts.QUEUED || 0) > 0;
+  if (generationActive && !wasActive) scheduleStatusPolling();
   updateAIOverview(result);
   const signature = JSON.stringify([result.summary?.counts, result.queue?.counts]);
   if (signature === lastGenerationSignature && !Number(result.summary?.counts?.RUNNING || 0)) return;
   lastGenerationSignature = signature;
   const params = new URLSearchParams();
+  const workspace = state.workspace;
   const query = byId("search-input").value.trim();
   const status = byId("status-filter").value;
+  // Keep the refresh scoped to the visible space, otherwise AIconnector letters leak into LinkedIn.
+  params.set("workspace", workspace);
   if (query) params.set("q", query);
   if (status) params.set("status", status);
   const jobs = await request(`/api/jobs?${params}`);
+  if (workspace !== state.workspace) return;
   state.jobs = jobs.jobs;
   renderJobs();
   if (!state.selectedId) return;
@@ -1966,7 +2258,7 @@ async function importCandidateContext() {
 async function loadKnowledge() {
   try {
     const result = await request("/api/knowledge");
-    const maxFiles = Number(result.max_files || 10);
+    const maxFiles = Number(result.max_files || MAX_KNOWLEDGE_EXAMPLES);
     state.knowledgeCount = result.files.length;
     const list = byId("knowledge-list");
     list.replaceChildren();
@@ -2036,13 +2328,13 @@ async function uploadKnowledge(replacementId = null, replacementFile = null) {
     await loadKnowledge();
     showToast(replacementId ? "Esempio sostituito in Cover Letter knowledge." : "Esempio aggiunto a Cover Letter knowledge.");
   } catch (error) { byId("knowledge-feedback").textContent = errorForDisplay(error); showToast(error, true); }
-  finally { button.disabled = !byId("knowledge-file").files?.length || state.knowledgeCount >= 10; }
+  finally { button.disabled = !byId("knowledge-file").files?.length || state.knowledgeCount >= MAX_KNOWLEDGE_EXAMPLES; }
 }
 
 function updateKnowledgeSelection() {
   const file = byId("knowledge-file").files?.[0];
   byId("knowledge-file-name").textContent = file ? `File selezionato: ${file.name}` : "Nessun file selezionato.";
-  byId("upload-knowledge").disabled = !file || state.knowledgeCount >= 10;
+  byId("upload-knowledge").disabled = !file || state.knowledgeCount >= MAX_KNOWLEDGE_EXAMPLES;
 }
 
 async function resolveAgentMigration(choice) {
@@ -2377,6 +2669,27 @@ function initializeSettingsAccordions() {
 }
 
 byId("sync-button").addEventListener("click", startLinkedInSync);
+byId("requirements-alert").addEventListener("click", (event) => {
+  event.stopPropagation();
+  if (byId("requirements-popover").classList.contains("hidden")) openRequirements();
+  else closeRequirements();
+});
+byId("requirements-close").addEventListener("click", closeRequirements);
+byId("requirements-save").addEventListener("click", () => void saveRequirements());
+document.addEventListener("click", (event) => {
+  const popover = byId("requirements-popover");
+  if (!popover.classList.contains("hidden") && !event.target.closest(".requirements-action")) closeRequirements();
+});
+document.addEventListener("keydown", (event) => {
+  if (event.key === "Escape" && !byId("requirements-popover").classList.contains("hidden")) {
+    closeRequirements();
+    byId("requirements-alert").focus();
+  }
+});
+
+for (const button of document.querySelectorAll(".workspace-choice")) {
+  button.addEventListener("click", () => void switchWorkspace(button.dataset.workspace));
+}
 byId("add-manual-job").addEventListener("click", () => {
   byId("manual-job-feedback").textContent = "";
   byId("manual-job-feedback").className = "inline-feedback manual-job-feedback";
@@ -2451,6 +2764,75 @@ byId("knowledge-file").addEventListener("change", () => {
 });
 byId("upload-knowledge").addEventListener("click", () => uploadKnowledge());
 byId("submit-letter-feedback").addEventListener("click", submitLetterFeedback);
+document.querySelectorAll("[data-feedback-preset]").forEach((chip) => chip.addEventListener("click", () => {
+  const input = byId("letter-feedback-comment");
+  input.value = chip.dataset.feedbackPreset;
+  input.focus();
+}));
+byId("load-generation-diagnostics")?.addEventListener("click", loadGenerationDiagnostics);
+byId("reset-company-profiles")?.addEventListener("click", resetIncompleteCompanyProfiles);
+byId("application-tracking")?.addEventListener("change", async (event) => {
+  if (!state.selectedId) return;
+  try {
+    const result = await request(`/api/jobs/${encodeURIComponent(state.selectedId)}/tracking`, {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ status: event.target.value }),
+    });
+    if (state.detail) state.detail.tracking = result.tracking;
+    showToast("Stato della candidatura salvato.");
+  } catch (error) { showToast(error, true); }
+});
+
+async function resetIncompleteCompanyProfiles() {
+  const output = byId("company-profiles-result");
+  try {
+    const status = await request("/api/company-profiles/status");
+    if (!status.incomplete) {
+      output.textContent = `Tutti i ${status.total} profili aziendali hanno fatti verificati.`;
+      return;
+    }
+    const preview = status.incomplete_companies.slice(0, 12).join(", ");
+    if (!window.confirm(`${status.incomplete} profili aziendali non hanno fatti verificati (${preview}…).\n\n` +
+        "Verranno segnati come scaduti: ogni azienda sarà ricercata di nuovo (1 ricerca web) solo quando " +
+        "generi la sua prossima lettera. Nessuna chiamata parte adesso. Continuare?")) return;
+    const result = await request("/api/company-profiles/reset-incomplete", { method: "POST" });
+    output.textContent = `${result.profiles} profili segnati per l’aggiornamento alla prossima lettera.`;
+    output.className = "inline-feedback is-success";
+  } catch (error) {
+    output.textContent = errorForDisplay(error);
+    output.className = "inline-feedback is-error";
+  }
+}
+
+async function loadGenerationDiagnostics() {
+  const output = byId("generation-diagnostics");
+  output.textContent = "Calcolo la diagnostica delle ultime generazioni…";
+  try {
+    const result = await request("/api/diagnostics/generation?days=14");
+    const summary = result.summary || {};
+    output.replaceChildren();
+    const findings = element("ul", "diagnostics-findings");
+    (summary.findings || []).forEach((text) => findings.append(element("li", "", text)));
+    output.append(element("h4", "", `Ultimi ${summary.window_days} giorni · ${summary.generations} generazioni`), findings);
+    const rows = [
+      ["Esiti", JSON.stringify(summary.outcomes || {})],
+      ["Laya (selezione)", JSON.stringify(summary.laya_selection || {})],
+      ["Motivi di revisione", JSON.stringify(summary.review_reasons || {})],
+      ["Formule trovate prima della correzione", JSON.stringify(summary.style_phrases_before_fix || {})],
+      ["Riscritture di stile applicate", String(summary.quality_rewrites_applied ?? 0)],
+      ["Esempi di stile medi per lettera", String(summary.average_style_examples ?? "—")],
+      ["Modelli", JSON.stringify(summary.models || {})],
+      ["Tempi mediani (ms)", JSON.stringify(summary.stage_median_ms || {})],
+      ["Database", JSON.stringify(summary.database || {})],
+      ["Warning nei log", JSON.stringify(summary.log_warnings || {})],
+    ];
+    const table = element("dl", "diagnostics-grid");
+    rows.forEach(([label, value]) => table.append(element("dt", "", label), element("dd", "", value)));
+    output.append(table);
+  } catch (error) {
+    output.textContent = errorForDisplay(error);
+  }
+}
 byId("add-letter-to-knowledge").addEventListener("click", addCurrentLetterToKnowledge);
 byId("preview-bulk-regeneration").addEventListener("click", previewBulkRegeneration);
 function invalidateBulkPreview() {
@@ -2519,6 +2901,7 @@ byId("status-filter").addEventListener("change", () => loadJobs().catch((error) 
 async function initializeDashboard() {
   initializeSettingsAccordions();
   initializeJobSorting();
+  initializeWorkspace();
   try {
     state.directoryHandle = await readDirectoryHandle();
   } catch (error) {
@@ -2535,7 +2918,7 @@ async function initializeDashboard() {
   }
   await loadSavedSyncReport();
   await refreshGenerationStatus().catch(() => {});
-  window.setInterval(() => refreshGenerationStatus().catch(() => {}), 5000);
+  scheduleStatusPolling();
 }
 
 initializeDashboard();

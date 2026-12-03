@@ -29,6 +29,7 @@ from linkedin_connector.ai_config import (
     AIConfigurationError, AISettingsStore, APIKeyStore, MODELS, default_settings,
 )
 from linkedin_connector.ai_provider import AIProviderError, OpenAIProvider, WEB_SEARCH_MODEL
+from linkedin_connector.letter_quality import looks_like_cover_letter
 from linkedin_connector.application_store import (
     ApplicationStore, MAX_KNOWLEDGE_FILE_BYTES, MAX_KNOWLEDGE_FILES, MAX_KNOWLEDGE_TEXT_CHARS,
 )
@@ -37,6 +38,7 @@ from linkedin_connector.database import JobStore, JobStoreError
 from linkedin_connector.generation import GenerationCoordinator
 from linkedin_connector.generation_store import GenerationStore
 from linkedin_connector.letter_documents import render_letter_documents, render_letter_document
+from linkedin_connector.letter_filenames import assign_download_filenames, candidate_name_from_context
 from linkedin_connector.observability import (
     MAX_LOG_LIMIT,
     LogQueryError,
@@ -456,7 +458,7 @@ class SyncCoordinator:
 
 class DashboardHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
-    allow_reuse_address = True
+    allow_reuse_address = False
 
     def __init__(
         self,
@@ -503,6 +505,23 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         self._bulk_plans: dict[str, dict[str, Any]] = {}
         super().__init__(address, DashboardRequestHandler)
         self.generation.start()
+        threading.Thread(target=self._daily_backup, name="database-backup", daemon=True).start()
+
+    def _daily_backup(self) -> None:
+        """One consistent database copy per day; kept outside the live data folder when it was moved."""
+        from linkedin_connector.database import PROJECT_DIRECTORY
+        data_directory = self.store.database_path.parent
+        local = data_directory == (PROJECT_DIRECTORY / "data").resolve()
+        target = data_directory / "backups" if local else PROJECT_DIRECTORY / "data_backups"
+        try:
+            path = self.store.backup_to(target)
+        except (OSError, sqlite3.Error) as error:
+            log_event(logging.WARNING, "database", "database.backup_failed",
+                      "The daily database backup could not be written.",
+                      context={"error_code": "backup_failed"}, details={"type": type(error).__name__})
+            return
+        log_event(logging.INFO, "database", "database.backup_completed",
+                  "Daily database backup written.", context={"outcome": "ready", "file": path.name})
 
     def _after_sync(self) -> None:
         self.generation_tasks.reconcile()
@@ -550,6 +569,10 @@ class DashboardHTTPServer(ThreadingHTTPServer):
         close_logging(self.log_directory)
 
 
+AUTO_EXAMPLE_MIN_RATING = 8
+QUIET_POLLING_ROUTES = {"ai.status", "sync.status", "ai.bulk_regeneration", "dashboard_asset"}
+
+
 class DashboardRequestHandler(BaseHTTPRequestHandler):
     server: DashboardHTTPServer
 
@@ -583,18 +606,24 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 status = self._response_status or 0
                 duration_ms = max(0, int((time.perf_counter() - self._request_started) * 1000))
                 level = logging.ERROR if status >= 500 else logging.WARNING if status >= 400 else logging.INFO
-                log_event(
-                    level,
-                    "http",
-                    "http.request.completed",
-                    "Dashboard request completed.",
-                    context={
-                        "route": self._route_label(),
-                        "method": getattr(self, "command", "UNKNOWN"),
-                        "status": status,
-                        "duration_ms": duration_ms,
-                    },
-                )
+                route = self._route_label()
+                # Successful polling (status every few seconds) was ~half of all log lines and
+                # rotated useful history away; slow or failed polls are still logged.
+                quiet = (level == logging.INFO and getattr(self, "command", "") == "GET" and
+                         route in QUIET_POLLING_ROUTES and duration_ms < 1_000)
+                if not quiet:
+                    log_event(
+                        level,
+                        "http",
+                        "http.request.completed",
+                        "Dashboard request completed.",
+                        context={
+                            "route": route,
+                            "method": getattr(self, "command", "UNKNOWN"),
+                            "status": status,
+                            "duration_ms": duration_ms,
+                        },
+                    )
 
     def _route_label(self) -> str:
         path = urlsplit(getattr(self, "path", "")).path
@@ -610,6 +639,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             "/api/settings/candidate-context",
             "/api/profile/cv",
             "/api/diagnostics/logs",
+            "/api/diagnostics/generation",
+            "/api/company-profiles/status",
+            "/api/company-profiles/reset-incomplete",
             "/api/diagnostics/client-error",
             "/api/ai/settings",
             "/api/laya/settings",
@@ -632,6 +664,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             return "jobs.local_decisions"
         if re.fullmatch(rf"/api/jobs/{JOB_ID_ROUTE}/feedback", path):
             return "jobs.feedback"
+        if re.fullmatch(rf"/api/jobs/{JOB_ID_ROUTE}/tracking", path):
+            return "jobs.tracking"
         if re.fullmatch(rf"/api/jobs/{JOB_ID_ROUTE}/knowledge", path):
             return "jobs.knowledge"
         if re.fullmatch(r"/api/ai/bulk/[a-f0-9]{32}(?:/cancel)?", path):
@@ -767,11 +801,63 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             raise DashboardRequestError("Il file o il contenuto supera il limite consentito.", 413)
         return self.rfile.read(length)
 
+    def _letter_download_names(self, job: dict[str, object], letters: list[dict[str, object]]) -> dict[int, str]:
+        """Readable download names: <Position>_CoverLetter_<Name>_<MMYY>.<ext>."""
+        name = candidate_name_from_context(self.server.user_profile_directory / "CANDIDATE_CONTEXT.md")
+        return assign_download_filenames(str(job.get("title") or ""), name, letters)
+
+    def _add_letter_as_example(self, job_id: str, letter: str) -> tuple[bool, str]:
+        """Save a well-rated letter as a style example; never raises."""
+        valid, reason = looks_like_cover_letter(letter)
+        if not valid:
+            return False, reason
+        if len(letter) > MAX_KNOWLEDGE_TEXT_CHARS:
+            return False, "Lettera troppo lunga per l'archivio esempi."
+        normalized = " ".join(letter.split())
+        try:
+            if any(" ".join(item["text"].split()) == normalized
+                   for item in self.server.application_data.knowledge_text()):
+                return False, "Già presente tra gli esempi."
+            self.server.application_data.add_knowledge(
+                f"voto-alto-{job_id}-cover-letter.txt", "txt", letter.encode("utf-8"), letter)
+        except (JobStoreError, sqlite3.Error) as error:
+            return False, str(error) or "Archivio esempi non disponibile."
+        log_event(logging.INFO, "dashboard", "knowledge.auto_added",
+                  "A highly rated letter was added to the style examples.", context={"outcome": "added"})
+        return True, "Aggiunta automaticamente agli esempi di stile."
+
     def do_GET(self) -> None:  # noqa: N802 - BaseHTTPRequestHandler API
         if not self._loopback_host_ok():
             self._error("La dashboard accetta richieste solo da localhost.", 403)
             return
         request = urlsplit(self.path)
+        if request.path == "/api/company-profiles/status":
+            try:
+                self._send_json(200, self.server.application_data.company_profile_status())
+            except sqlite3.Error:
+                self._error("Profili aziendali non leggibili.", 500)
+            return
+        if request.path == "/api/diagnostics/generation":
+            params = parse_qs(request.query)
+            diagnostics = getattr(self.server.generation, "diagnostics", None)
+            if diagnostics is None:
+                self._error("Diagnostica non disponibile.", 503)
+                return
+            try:
+                days = max(1, min(int((params.get("days") or ["14"])[0]), 365))
+                job_id = (params.get("job_id") or [""])[0]
+                if job_id and not re.fullmatch(JOB_ID_ROUTE, job_id):
+                    raise ValueError("job_id")
+                log_directory = self.server.store.database_path.parent / "logs"
+                self._send_json(200, {
+                    "summary": diagnostics.summary(days=days, log_directory=log_directory),
+                    "recent": diagnostics.latest(job_id or None, limit=20),
+                })
+            except ValueError:
+                self._error("Parametri della diagnostica non validi.", 400)
+            except sqlite3.Error:
+                self._error("Diagnostica non leggibile dal database locale.", 500)
+            return
         if request.path == "/api/laya/settings":
             try:
                 self._send_json(200, self.server.generation.local_decisions.status())
@@ -812,8 +898,11 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             params = parse_qs(request.query)
             query = params.get("q", [""])[0]
             status = params.get("status", [""])[0] or None
+            workspace = params.get("workspace", [""])[0] or None
             try:
-                jobs = self.server.store.get_dashboard_jobs(query=query, status=status)
+                jobs = self.server.store.get_dashboard_jobs(
+                    query=query, status=status, workspace=workspace
+                )
             except JobStoreError as error:
                 self._error(str(error))
                 return
@@ -1021,6 +1110,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 if materials.get("cover_letter_text"):
                     self.server.generation_tasks.ensure_current_version(
                         job_match.group(1), str(materials["cover_letter_text"]))
+                download_names = self._letter_download_names(bundle["job"], bundle.get("cover_letters", []))
+                for letter in bundle.get("cover_letters", []):
+                    letter["download_filename"] = download_names.get(int(letter["id"]), "")
                 bundle["research"] = self.server.application_data.get_research(job_match.group(1))
                 if bundle["research"]:
                     cached_pages = self.server.application_data.get_research_pages(
@@ -1028,6 +1120,7 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     bundle["research"]["page_texts"] = cached_pages or []
                 bundle["local_decisions"] = self.server.generation.local_decisions.get(job_match.group(1))
                 bundle["feedback"] = self.server.application_data.feedback_history(job_match.group(1))
+                bundle["tracking"] = self.server.application_data.get_tracking(job_match.group(1))
                 self._send_json(200, bundle)
             return
 
@@ -1057,6 +1150,15 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             download = parse_qs(request.query).get("download", [""])[0] == "1"
             disposition = "attachment" if download or file_format == "docx" else "inline"
             safe_name = f"cover-letter-v{int(record['version']):02d}.{file_format}"
+            try:
+                owner = self.server.store.get_job_bundle(str(record["linkedin_job_id"]))
+                if owner is not None:
+                    safe_name = self._letter_download_names(
+                        owner["job"], owner.get("cover_letters", [])).get(int(record["id"]), safe_name)
+                    if download:
+                        self.server.store.mark_letter_downloaded(str(record["linkedin_job_id"]))
+            except (sqlite3.Error, JobStoreError, ValueError):
+                pass
             self._send_headers(200, media_type, len(contents))
             self.send_header(
                 "Content-Disposition",
@@ -1388,6 +1490,41 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_json(201 if created else 200, {"created": created, "job": job})
             return
 
+        downloaded_match = re.fullmatch(rf"/api/jobs/({JOB_ID_ROUTE})/letter-downloaded", request.path)
+        if downloaded_match:
+            try:
+                if self.server.store.get_job(downloaded_match.group(1)) is None:
+                    raise JobStoreError("No saved job found.")
+                self.server.store.mark_letter_downloaded(downloaded_match.group(1))
+            except JobStoreError as error:
+                self._error(str(error), 404)
+                return
+            job = self.server.store.get_job(downloaded_match.group(1))
+            self._send_json(200, {"job": job})
+            return
+
+        requirements_match = re.fullmatch(rf"/api/jobs/({JOB_ID_ROUTE})/application-requirements", request.path)
+        if requirements_match:
+            try:
+                if self.headers.get_content_type() != "application/json":
+                    raise DashboardRequestError("Il contenuto deve essere JSON.", 415)
+                payload = json.loads(self._read_body(20_000).decode("utf-8"))
+                if not isinstance(payload, dict) or not isinstance(payload.get("requirements"), list):
+                    raise DashboardRequestError("Invia un elenco 'requirements'.")
+                job = self.server.store.set_application_requirements(
+                    requirements_match.group(1), payload["requirements"])
+            except DashboardRequestError as error:
+                self._error(str(error), error.status)
+                return
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._error("JSON non valido.")
+                return
+            except JobStoreError as error:
+                self._error(str(error), 404 if str(error).startswith("No saved job") else 400)
+                return
+            self._send_json(200, {"job": job})
+            return
+
         application_status_match = re.fullmatch(rf"/api/jobs/({JOB_ID_ROUTE})/application-status", request.path)
         if application_status_match:
             try:
@@ -1549,6 +1686,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 extracted = extract_cv_text(file_format, contents)
                 if len(extracted) > MAX_KNOWLEDGE_TEXT_CHARS:
                     raise DashboardRequestError("Il testo estratto supera 30.000 caratteri.", 413)
+                valid, reason = looks_like_cover_letter(extracted)
+                if not valid:
+                    raise DashboardRequestError(reason, 422)
                 saved = self.server.application_data.add_knowledge(filename, file_format, contents, extracted)
             except DashboardRequestError as error:
                 self._error(str(error), error.status)
@@ -1560,6 +1700,18 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._error("Impossibile salvare l'esempio nel database locale.", 500)
                 return
             self._send_json(201, {"file": saved, "files": self.server.application_data.list_knowledge()})
+            return
+
+        if request.path == "/api/company-profiles/reset-incomplete":
+            try:
+                result = self.server.application_data.reset_incomplete_company_profiles()
+            except (sqlite3.Error, JobStoreError):
+                self._error("Impossibile aggiornare i profili aziendali.", 500)
+                return
+            log_event(logging.INFO, "dashboard", "company_profiles.reset_incomplete",
+                      "Incomplete company profiles were marked for refresh on next use.",
+                      context={"count": result["profiles"]})
+            self._send_json(200, {**result, "status": self.server.application_data.company_profile_status()})
             return
 
         knowledge_replace = re.fullmatch(r"/api/knowledge/(\d+)/replace", request.path)
@@ -1652,6 +1804,35 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
             self._send_json(200, {"research": saved, "company_profile_saved": company_profile_saved})
             return
 
+        tracking_match = re.fullmatch(rf"/api/jobs/({JOB_ID_ROUTE})/tracking", request.path)
+        if tracking_match:
+            job_id = tracking_match.group(1)
+            try:
+                if self.headers.get_content_type() != "application/json":
+                    raise DashboardRequestError("Il contenuto deve essere JSON.", 415)
+                payload = json.loads(self._read_body(2_000).decode("utf-8"))
+                if not isinstance(payload, dict) or set(payload) != {"status"} or not isinstance(payload["status"], str):
+                    raise DashboardRequestError("Specifica lo stato della candidatura.")
+                if self.server.store.get_job_bundle(job_id) is None:
+                    raise DashboardRequestError("Annuncio non trovato.", 404)
+                tracking = self.server.application_data.set_tracking(job_id, payload["status"])
+                if payload["status"] in {"APPLIED", "INTERVIEW", "REJECTED", "OFFER"}:
+                    try:
+                        self.server.store.mark_processed(job_id)
+                    except JobStoreError:
+                        pass
+            except DashboardRequestError as error:
+                self._error(str(error), error.status)
+                return
+            except JobStoreError as error:
+                self._error(str(error), 400)
+                return
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._error("JSON non valido.")
+                return
+            self._send_json(200, {"tracking": tracking})
+            return
+
         feedback_match = re.fullmatch(rf"/api/jobs/({JOB_ID_ROUTE})/feedback", request.path)
         if feedback_match:
             job_id = feedback_match.group(1)
@@ -1677,6 +1858,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 if active is None:
                     raise DashboardRequestError("Non riesco a identificare la versione attiva.", 409)
                 self.server.application_data.add_feedback(job_id, int(active["version"]), rating, comment)
+                added_to_examples, example_note = False, ""
+                if rating >= AUTO_EXAMPLE_MIN_RATING:
+                    added_to_examples, example_note = self._add_letter_as_example(job_id, letter)
             except DashboardRequestError as error:
                 self._error(str(error), error.status)
                 return
@@ -1687,7 +1871,8 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                 self._error("JSON non valido.")
                 return
             self._send_json(200, {"version": int(active["version"]),
-                "feedback": self.server.application_data.feedback_history(job_id)})
+                "feedback": self.server.application_data.feedback_history(job_id),
+                "added_to_examples": added_to_examples, "example_note": example_note})
             return
 
         knowledge_match = re.fullmatch(rf"/api/jobs/({JOB_ID_ROUTE})/knowledge", request.path)
@@ -1703,6 +1888,9 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     raise DashboardRequestError("Crea prima la cover letter.", 409)
                 if len(letter) > MAX_KNOWLEDGE_TEXT_CHARS:
                     raise DashboardRequestError("La lettera supera il limite di Cover Letter knowledge.", 413)
+                valid, reason = looks_like_cover_letter(letter)
+                if not valid:
+                    raise DashboardRequestError(reason, 422)
                 normalized = " ".join(letter.split())
                 if any(" ".join(item["text"].split()) == normalized
                        for item in self.server.application_data.knowledge_text()):
@@ -1755,6 +1943,10 @@ class DashboardRequestHandler(BaseHTTPRequestHandler):
                     file_format=file_format,
                     contents=content,
                 )
+                try:
+                    self.server.store.mark_processed(job_id)
+                except JobStoreError:
+                    pass  # IGNORED jobs keep their status
                 log_event(logging.INFO, "generation", "generation.stage_timing", "Requested document exported from current saved text.",
                           context={"generation_id": new_request_id(), "stage": "export_"+file_format, "duration_ms": round((time.perf_counter()-export_started)*1000), "outcome": "ready", "file_format": file_format})
             except DashboardRequestError as error:
@@ -2120,7 +2312,7 @@ def _validate_file_contents(file_format: str, contents: bytes) -> None:
 
 
 def serve_dashboard(
-    *, port: int = 8765, host: str = "127.0.0.1", open_browser: bool = False
+    *, port: int = 0, host: str = "127.0.0.1", open_browser: bool = False
 ) -> None:
     """Serve the local dashboard on loopback only."""
     if host not in {"127.0.0.1", "localhost"}:

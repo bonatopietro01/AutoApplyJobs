@@ -1,0 +1,22 @@
+# AIconnector – criteri di ricerca
+
+Claude legge questo file prima di cercare offerte. Modificalo liberamente: ogni riga è un'indicazione per la ricerca.
+
+## Ruoli da cercare
+- (es. AI / automation engineer, data analyst, product engineer)
+
+## Settori preferiti
+- (es. pharma, medtech, healthcare)
+
+## Luoghi
+- (es. Milano, Svizzera, remoto in Europa)
+
+## Esclusioni
+- Posizioni di dottorato / PhD
+- (aggiungi altre esclusioni: seniority, tipo di contratto, aziende)
+
+## Lingua delle cover letter
+- Sempre in inglese
+
+## Fonti
+- Career page aziendali e job board pubblici. Non navigare LinkedIn in automatico.
